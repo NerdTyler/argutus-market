@@ -82,6 +82,12 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
                     case "listitems" -> search(p, args);
                     case "xpbuy" -> xp(p, args, label, true);
                     case "xpsell" -> xp(p, args, label, false);
+                    case "ebuy" -> ebuy(p, args, label);
+                    case "esell" -> esell(p, args, label);
+                    case "esellall" -> esellall(p, label);
+                    case "evalue" -> evalue(p, args, label);
+                    case "einfo" -> einfo(p, args, label);
+                    case "ehandvalue" -> ehandvalue(p);
                     default -> p.sendMessage("§cUnknown market command.");
                 }
             }
@@ -327,6 +333,7 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         List<String> keys = new ArrayList<>();
         for (String key : service.store().tradeableKeys()) {
             if (MarketService.isXpKey(key)) continue; // the XP key is internal — never an item surface (§M12)
+            if (MarketService.isEnchantKey(key)) continue; // enchants have their own desk (§M15)
             if (!needle.isEmpty() && !key.toUpperCase(Locale.ROOT).contains(needle)) continue;
             if (service.bookQuote(key) == null) continue;
             keys.add(key);
@@ -387,17 +394,198 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         }
     }
 
-    /** A player's total XP points, from the vanilla curve (level + progress). */
-    static int xpOf(Player p) {
+    /** A player's total XP points, from the vanilla curve (level + progress). Public: the GUI hub trades XP through the same helpers. */
+    public static int xpOf(Player p) {
         int progress = (int) Math.round(p.getExp() * (double) XpMath.pointsToNext(p.getLevel()));
         return XpMath.totalPoints(p.getLevel(), progress);
     }
 
-    static void setXp(Player p, int totalPoints) {
+    public static void setXp(Player p, int totalPoints) {
         XpMath.LevelProgress lp = XpMath.fromTotal(Math.max(0, totalPoints));
         p.setLevel(lp.level());
         p.setExp(lp.pointsToNext() == 0 ? 0f : (float) lp.pointsIntoLevel() / (float) lp.pointsToNext());
         p.setTotalExperience(Math.max(0, totalPoints));
+    }
+
+    // ------------------------------------------------------------ the enchant market (§M15)
+
+    /**
+     * Divinity's enchant desk, on the held-item model: /ebuy adds
+     * levels to the held item, /esell strips them for money,
+     * /esellall strips everything, /evalue and /einfo quote,
+     * /ehandvalue values the held item's enchants. Same
+     * collision rule, same two-step confirm, same trading gate
+     * (the service's judges enforce it) as every trade door.
+     * While Divinity lives its own desk answers and this surface
+     * is the understudy — enchantGateError carries that refusal.
+     */
+
+    private void ebuy(Player p, String[] args, String label) {
+        if (args.length < 2) { p.sendMessage("§eUsage: /" + label + " <enchant> <levels>"); return; }
+        int levels = parseInt(args[1], -1);
+        if (levels <= 0) { p.sendMessage("§cLevels must be a positive number."); return; }
+        org.bukkit.enchantments.Enchantment ench = EnchantItems.resolve(args[0]);
+        if (ench == null) { p.sendMessage("§cUnknown enchant: " + args[0]); return; }
+        String key = MarketService.enchantKeyOf(args[0]);
+        ItemStack hand = heldItem(p);
+        if (hand == null) return;
+        String gate = service.enchantGateError(key);
+        if (gate != null) { p.sendMessage(gate); return; }
+        var j = service.judgeEnchantBuy(p.getUniqueId(), key, levels, EnchantItems.levelOf(hand, ench), ench.getMaxLevel());
+        if (!j.ok()) { p.sendMessage("§c" + j.refusal()); pending.remove(p.getUniqueId()); return; }
+        if (!confirmArmed(p, "ebuy", key + ":" + j.qty())) {
+            p.sendMessage("§eBuy " + j.qty() + " level(s) of " + MarketService.enchantPathOf(key) + " onto the held item for "
+                    + fmt(j.total()) + (j.realMoney() ? "" : " backup credit") + "? Run /" + label + " " + args[0] + " " + j.qty() + " again to confirm.");
+            return;
+        }
+        pending.remove(p.getUniqueId());
+        ItemStack now = heldItem(p);
+        if (now == null) return;
+        int cur = EnchantItems.levelOf(now, ench);
+        var out = service.executeEnchantBuy(p.getUniqueId(), p.getName(), key, levels, cur, ench.getMaxLevel(), plugin.dayIndex(), System.currentTimeMillis());
+        if (!out.ok()) { p.sendMessage("§c" + out.refusal()); return; }
+        EnchantItems.setLevel(now, ench, cur + out.qty());
+        p.getInventory().setItemInMainHand(now);
+        p.sendMessage("§aBought " + out.qty() + " level(s) of " + MarketService.enchantPathOf(key) + " for " + fmt(out.total()) + ". Balance: " + fmt(out.balanceAfter()) + ".");
+    }
+
+    private void esell(Player p, String[] args, String label) {
+        if (args.length < 2) { p.sendMessage("§eUsage: /" + label + " <enchant> <levels>"); return; }
+        int levels = parseInt(args[1], -1);
+        if (levels <= 0) { p.sendMessage("§cLevels must be a positive number."); return; }
+        org.bukkit.enchantments.Enchantment ench = EnchantItems.resolve(args[0]);
+        if (ench == null) { p.sendMessage("§cUnknown enchant: " + args[0]); return; }
+        String key = MarketService.enchantKeyOf(args[0]);
+        ItemStack hand = heldItem(p);
+        if (hand == null) return;
+        String gate = service.enchantGateError(key);
+        if (gate != null) { p.sendMessage(gate); return; }
+        var j = service.judgeEnchantSell(p.getUniqueId(), key, levels, EnchantItems.levelOf(hand, ench), plugin.dayIndex());
+        if (!j.ok()) { p.sendMessage("§c" + j.refusal()); pending.remove(p.getUniqueId()); return; }
+        if (!confirmArmed(p, "esell", key + ":" + j.qty())) {
+            p.sendMessage("§eSell " + j.qty() + " level(s) of " + MarketService.enchantPathOf(key) + " from the held item for "
+                    + fmt(j.total()) + (j.realMoney() ? "" : " backup credit") + "? Run /" + label + " " + args[0] + " " + j.qty() + " again to confirm.");
+            return;
+        }
+        pending.remove(p.getUniqueId());
+        ItemStack now = heldItem(p);
+        if (now == null) return;
+        int cur = EnchantItems.levelOf(now, ench);
+        var j2 = service.judgeEnchantSell(p.getUniqueId(), key, j.qty(), cur, plugin.dayIndex());
+        if (!j2.ok()) { p.sendMessage("§c" + j2.refusal()); return; }
+        // Strip first, money second — on a failed payment the levels go straight back (the items order).
+        EnchantItems.setLevel(now, ench, cur - j2.qty());
+        p.getInventory().setItemInMainHand(now);
+        var out = service.executeEnchantSellMoney(p.getUniqueId(), p.getName(), key, j2.qty(), plugin.dayIndex(), System.currentTimeMillis());
+        if (!out.ok()) {
+            EnchantItems.setLevel(now, ench, cur);
+            p.getInventory().setItemInMainHand(now);
+            p.sendMessage("§c" + out.refusal());
+            return;
+        }
+        p.sendMessage("§aSold " + out.qty() + " level(s) of " + MarketService.enchantPathOf(key) + " for " + fmt(out.total()) + ". Balance: " + fmt(out.balanceAfter()) + ".");
+    }
+
+    private void esellall(Player p, String label) {
+        if (!service.tradingEnabled()) { p.sendMessage("§c" + MarketService.TRADING_OFF_REFUSAL); return; }
+        ItemStack hand = heldItem(p);
+        if (hand == null) return;
+        var all = EnchantItems.allOf(hand);
+        if (all.isEmpty()) { p.sendMessage("§eThe held item carries no enchants."); return; }
+        StringBuilder manifest = new StringBuilder();
+        double total = 0;
+        int lines = 0;
+        for (var e : all.entrySet()) {
+            String key = EnchantItems.bookKeyOf(e.getKey());
+            if (service.enchantGateError(key) != null) continue;
+            var j = service.judgeEnchantSell(p.getUniqueId(), key, e.getValue(), e.getValue(), plugin.dayIndex());
+            if (!j.ok() || j.qty() <= 0) continue;
+            if (manifest.length() > 0) manifest.append(';');
+            manifest.append(key).append('=').append(j.qty());
+            total += j.total();
+            lines++;
+        }
+        if (lines == 0) { p.sendMessage("§eNothing strippable at the book right now."); return; }
+        if (!confirmArmed(p, "esellall", manifest.toString())) {
+            p.sendMessage("§eStrip " + lines + " enchant(s) from the held item for about " + fmt(total) + "? Run /" + label + " again to confirm.");
+            return;
+        }
+        pending.remove(p.getUniqueId());
+        double earned = 0;
+        int done = 0;
+        for (String part : manifest.toString().split(";")) {
+            int eq = part.indexOf('=');
+            String key = part.substring(0, eq);
+            int qty = Integer.parseInt(part.substring(eq + 1));
+            org.bukkit.enchantments.Enchantment ench = EnchantItems.resolve(key);
+            ItemStack now = heldItem(p);
+            if (ench == null || now == null) continue;
+            int cur = EnchantItems.levelOf(now, ench);
+            if (cur < qty) continue;
+            EnchantItems.setLevel(now, ench, cur - qty);
+            p.getInventory().setItemInMainHand(now);
+            var out = service.executeEnchantSellMoney(p.getUniqueId(), p.getName(), key, qty, plugin.dayIndex(), System.currentTimeMillis());
+            if (!out.ok()) {
+                EnchantItems.setLevel(now, ench, cur);
+                p.getInventory().setItemInMainHand(now);
+                continue;
+            }
+            earned += out.total();
+            done++;
+        }
+        p.sendMessage("§aStripped " + done + " enchant(s) for " + fmt(earned) + ". Balance: " + fmt(service.displayedBalance(p.getUniqueId())) + ".");
+    }
+
+    private void evalue(Player p, String[] args, String label) {
+        if (args.length < 2) { p.sendMessage("§eUsage: /" + label + " <enchant> <levels>"); return; }
+        int levels = parseInt(args[1], -1);
+        if (levels <= 0) { p.sendMessage("§cLevels must be a positive number."); return; }
+        String key = MarketService.enchantKeyOf(args[0]);
+        String gate = service.enchantGateError(key);
+        if (gate != null) { p.sendMessage(gate); return; }
+        Double unit = service.sellUnit(key);
+        if (unit == null) { p.sendMessage("§cNo book price for " + key + "."); return; }
+        p.sendMessage("§6" + levels + " level(s) of " + MarketService.enchantPathOf(key) + "§e is worth §f" + fmt(unit * levels)
+                + "§e at the book's sell price (" + fmt(unit) + " per level).");
+    }
+
+    private void einfo(Player p, String[] args, String label) {
+        if (args.length < 1) { p.sendMessage("§eUsage: /" + label + " <enchant>"); return; }
+        String key = MarketService.enchantKeyOf(args[0]);
+        String gate = service.enchantGateError(key);
+        if (gate != null) { p.sendMessage(gate); return; }
+        Double quote = service.bookQuote(key);
+        if (quote == null) { p.sendMessage("§cNo book price for " + key + "."); return; }
+        p.sendMessage("§6" + MarketService.enchantPathOf(key) + "§e — book stock §f" + (long) Math.floor(service.store().shadowQty(key))
+                + " levels§e, buy §f" + fmt(service.buyUnit(key)) + "§e, sell §f" + fmt(service.sellUnit(key)) + "§e per level.");
+    }
+
+    private void ehandvalue(Player p) {
+        ItemStack hand = heldItem(p);
+        if (hand == null) return;
+        var all = EnchantItems.allOf(hand);
+        if (all.isEmpty()) { p.sendMessage("§eThe held item carries no enchants."); return; }
+        double total = 0;
+        int valued = 0;
+        for (var e : all.entrySet()) {
+            String key = EnchantItems.bookKeyOf(e.getKey());
+            if (service.enchantGateError(key) != null) continue;
+            Double unit = service.sellUnit(key);
+            if (unit == null) continue;
+            double v = unit * e.getValue();
+            p.sendMessage("§7" + MarketService.enchantPathOf(key) + " " + e.getValue() + " — §f" + fmt(v));
+            total += v;
+            valued++;
+        }
+        if (valued == 0) { p.sendMessage("§eNone of the held item's enchants trade at the book right now."); return; }
+        p.sendMessage("§6Held enchants total: §f" + fmt(total) + "§6 at the book's sell prices.");
+    }
+
+    /** The main-hand item, or null (with the message sent) when the hand is empty. */
+    private ItemStack heldItem(Player p) {
+        ItemStack hand = p.getInventory().getItemInMainHand();
+        if (hand == null || hand.getType() == Material.AIR) { p.sendMessage("§cYour hand is empty."); return null; }
+        return hand;
     }
 
     // ------------------------------------------------------------ admin
@@ -497,6 +685,7 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
                     String pre = args[0].toUpperCase(Locale.ROOT);
                     for (String key : service.store().tradeableKeys()) {
                         if (MarketService.isXpKey(key)) continue;
+                        if (MarketService.isEnchantKey(key)) continue;
                         if (mirroring && !ItemKeys.isModdedKey(key) && name.equals("buy")) continue;
                         if (key.toUpperCase(Locale.ROOT).startsWith(pre)) out.add(key);
                     }
@@ -505,7 +694,15 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
                     String pre = args[0].toUpperCase(Locale.ROOT);
                     for (String key : service.store().tradeableKeys()) {
                         if (MarketService.isXpKey(key)) continue;
+                        if (MarketService.isEnchantKey(key)) continue;
                         if (key.toUpperCase(Locale.ROOT).startsWith(pre)) { out.add(key); out.add("!" + key); }
+                    }
+                }
+                case "ebuy", "esell", "evalue", "einfo" -> {
+                    String pre = args[0].toLowerCase(Locale.ROOT);
+                    for (String key : service.knownEnchantKeys()) {
+                        String path = MarketService.enchantPathOf(key);
+                        if (path.startsWith(pre)) out.add(path);
                     }
                 }
                 case "balance", "sendcash", "setbal", "editbal", "clearbal" -> {
@@ -516,6 +713,7 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
                 case "listitems" -> {
                     for (String key : service.store().tradeableKeys()) {
                         if (MarketService.isXpKey(key)) continue;
+                        if (MarketService.isEnchantKey(key)) continue;
                         if (key.toUpperCase(Locale.ROOT).startsWith(args[0].toUpperCase(Locale.ROOT))) out.add(key);
                     }
                 }

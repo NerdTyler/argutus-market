@@ -808,4 +808,196 @@ public final class MarketService {
                 "sold-day", String.valueOf(day), "sold-today-after", EventData.num(store.soldToday(player, day))), nowMillis);
         return new TradeOutcome(true, null, points, unit, credit, balanceAfter, real);
     }
+
+    // ------------------------------------------------------------ the enchant market (§M15)
+
+    /**
+     * Enchants are a distinct commodity class in the same book,
+     * under their own key space: {@code enchant:<path>} (a
+     * namespace-carrying path keeps its namespace —
+     * {@code enchant:somemod:rage}). The keys are colon keys, so
+     * the store prices them from the REFERENCE book (§M5) exactly
+     * like modded items: the basis is Divinity's enchant table
+     * while it lives (the host folds the port's live enchant
+     * entries into the reference basis on its refresh — the
+     * file-basis snapshot pattern of §M6), the config reference
+     * table or the scrap default where Divinity never priced the
+     * enchant, and the shadow curve learns from real trade volume
+     * from there. They never collide with item keys (no colon
+     * item key starts with the prefix) or the XP key.
+     *
+     * ACCESS CLASS: enchants are Divinity-priced commodities, so
+     * they take the VANILLA items' rule — while Divinity lives,
+     * its own enchant desk answers (this surface is the
+     * understudy); this desk trades in OUTAGE and PROMOTED.
+     *
+     * THE HELD-ITEM MODEL lives with the callers: this layer is
+     * Bukkit-free and sees the held item only as (current level,
+     * max level) integers. Buying adds levels, selling strips
+     * them; the caller applies/strips and restores on refusal,
+     * in the items order. Refusals are TOTAL for the classes
+     * where a partial trade would lie: insufficient funds, the
+     * enchant not on the item (or fewer levels than asked), and
+     * levels that would pass the item's max. The daily sell cap
+     * slices, exactly as item sells slice.
+     */
+    public static final String ENCHANT_PREFIX = "enchant:";
+
+    public static boolean isEnchantKey(String key) { return key != null && key.startsWith(ENCHANT_PREFIX); }
+
+    /** Normalize any enchant reference — a bare name, a minecraft: key, an enchant: book key — to the book key. */
+    public static String enchantKeyOf(String ref) {
+        if (ref == null) return ENCHANT_PREFIX;
+        String t = ref.trim().toLowerCase(java.util.Locale.ROOT);
+        if (t.startsWith(ENCHANT_PREFIX)) return t;
+        if (t.startsWith("minecraft:")) return ENCHANT_PREFIX + t.substring("minecraft:".length());
+        return ENCHANT_PREFIX + t;
+    }
+
+    /** The display path of an enchant book key (the prefix stripped). */
+    public static String enchantPathOf(String key) {
+        return isEnchantKey(key) ? key.substring(ENCHANT_PREFIX.length()) : key;
+    }
+
+    /**
+     * Fold Divinity's live enchant table into a reference-basis
+     * table: Divinity's price wins for every enchant it prices
+     * (it is the snapshot authority for its own desk), the base
+     * table (config) fills the gaps. Pure, so the host's basis
+     * refresh is testable at this seam.
+     */
+    public static Map<String, Double> withEnchantBasis(Map<String, Double> base, Map<String, EconomyPort.LiveEntry> liveEnchants) {
+        Map<String, Double> out = new LinkedHashMap<>(base);
+        if (liveEnchants != null) {
+            liveEnchants.forEach((k, v) -> { if (v != null && v.price() > 0) out.put(k, v.price()); });
+        }
+        return out;
+    }
+
+    /** Every enchant key this market can quote: the book's known enchant keys plus Divinity's live table, sorted. */
+    public java.util.List<String> knownEnchantKeys() {
+        java.util.TreeSet<String> out = new java.util.TreeSet<>();
+        for (String key : store.tradeableKeys()) if (isEnchantKey(key)) out.add(key);
+        out.addAll(economy.liveEnchantEntries().keySet());
+        return java.util.List.copyOf(out);
+    }
+
+    /** Enchants trade here exactly when vanilla items do: not while Divinity lives. */
+    public boolean enchantTradeableNow() {
+        return BackupMarketMath.accessOpen(state == State.MIRRORING, false);
+    }
+
+    /** The per-enchant refusal while Divinity's own desk holds the trade, or null when this desk may trade. */
+    public String enchantGateError(String key) {
+        if (enchantTradeableNow()) return null;
+        return "§eDivinityEconomy is live — §f" + key + "§e trades at §f/ebuy§e (Divinity's own enchant desk). This market's enchant desk opens when Divinity is down, or in forever mode.";
+    }
+
+    public Double enchantQuote(String key) { return bookQuote(key); }
+
+    /** Judge an enchant buy: add {@code levels} to a held item carrying {@code currentLevel} of a max-{@code maxLevel} enchant. Total refusals (§M15). */
+    public Judgement judgeEnchantBuy(UUID player, String key, int levels, int currentLevel, int maxLevel) {
+        String gate = tradingRefusal();
+        if (gate != null) return Judgement.refuse(gate);
+        Double quote = bookQuote(key);
+        if (quote == null) return Judgement.refuse(key + " is not traded here (no Divinity enchant price, no reference basis).");
+        if (levels <= 0) return Judgement.refuse("Levels must be positive.");
+        if (levels > settings.maxQty()) return Judgement.refuse("At most " + settings.maxQty() + " levels per trade.");
+        if (currentLevel + levels > maxLevel) {
+            return Judgement.refuse("That would take " + key + " to level " + (currentLevel + levels)
+                    + " — past its max level " + maxLevel + ". Enchant buys are all-or-nothing.");
+        }
+        if (store.shadowQty(key) < levels) {
+            return Judgement.refuse("The book holds only " + (long) Math.floor(store.shadowQty(key)) + " levels of " + key + " right now.");
+        }
+        double unit = BackupMarketMath.playerBuyUnit(quote, economy.buyScale());
+        double total = levels * unit;
+        boolean real = realMoneyLeg();
+        double balance = real ? economy.balance(player) : store.ledgerBalance(player);
+        if (real ? balance + 1e-9 < total : !BackupMarketMath.canDebit(balance, total)) {
+            return Judgement.refuse("Not enough " + (real ? "money" : "backup credit") + ": " + levels + " levels of " + key
+                    + " cost " + fmt(total) + ", balance is " + fmt(balance) + ".");
+        }
+        return new Judgement(true, null, levels, unit, total, real);
+    }
+
+    /** Execute an enchant buy's money + book side (re-judged against the held item's CURRENT levels); the caller applies the levels. */
+    public TradeOutcome executeEnchantBuy(UUID player, String playerName, String key, int levels, int currentLevel, int maxLevel, long day, long nowMillis) {
+        Judgement j = judgeEnchantBuy(player, key, levels, currentLevel, maxLevel);
+        if (!j.ok()) return TradeOutcome.refuse(j.refusal());
+        if (j.realMoney()) {
+            if (!economy.withdraw(player, j.total())) {
+                return TradeOutcome.refuse("The withdrawal failed — no money moved, no levels applied.");
+            }
+        } else if (!store.ledgerDebit(player, j.total())) {
+            return TradeOutcome.refuse("Not enough backup credit (short "
+                    + fmt(BackupMarketMath.shortfall(store.ledgerBalance(player), j.total())) + "). Sell into the backup to earn credit.");
+        }
+        store.shadowImport(key, j.qty());
+        recordTrend(key, j.qty(), true);
+        double balanceAfter = j.realMoney() ? economy.balance(player) : store.ledgerBalance(player);
+        if (j.realMoney()) store.refreshKnownBalance(player, balanceAfter, nowMillis);
+        store.logTrade(new SharedMarketStore.TradeLogEntry(day, playerName, player.toString(), key, j.qty(), j.unitPrice(), -j.total(), balanceAfter));
+        store.save();
+        emit(MarketEvent.TRADE_BUY, data(
+                "player", player.toString(), "name", playerName, "item", key,
+                "qty", String.valueOf(j.qty()), "unit", EventData.num(j.unitPrice()), "total", EventData.num(j.total()),
+                "real", j.realMoney() ? "1" : "0", "day", String.valueOf(day),
+                "shadow-after", EventData.num(store.shadowQty(key)),
+                "balance-after", EventData.num(balanceAfter)), nowMillis);
+        return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney());
+    }
+
+    /** Judge an enchant sell: strip {@code levels} from a held item carrying {@code heldLevel}. The daily cap slices, as item sells do; the not-on-item classes refuse totally. */
+    public Judgement judgeEnchantSell(UUID player, String key, int levels, int heldLevel, long day) {
+        String gate = tradingRefusal();
+        if (gate != null) return Judgement.refuse(gate);
+        Double quote = bookQuote(key);
+        if (quote == null) return Judgement.refuse(key + " is not traded here (no Divinity enchant price, no reference basis).");
+        if (levels <= 0) return Judgement.refuse("Levels must be positive.");
+        if (heldLevel <= 0) return Judgement.refuse("The held item does not carry " + key + ".");
+        if (levels > heldLevel) {
+            return Judgement.refuse("The held item carries only " + heldLevel + " level(s) of " + key
+                    + " — enchant sells are all-or-nothing below that.");
+        }
+        int qty = Math.min(levels, settings.maxQty());
+        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
+        double headroom = BackupMarketMath.sellCreditHeadroom(store.soldToday(player, day), settings.dailySellCap());
+        qty = BackupMarketMath.sellQtyUnderCap(qty, unit, headroom);
+        if (qty <= 0) return Judgement.refuse("Daily sell cap reached (" + fmt(settings.dailySellCap()) + " credit/day). Try again tomorrow.");
+        return new Judgement(true, null, qty, unit, qty * unit, realMoneyLeg());
+    }
+
+    /** Execute an enchant sell's money + book side for exactly {@code levels} — the caller strips the levels first and restores them on refusal (the items order). */
+    public TradeOutcome executeEnchantSellMoney(UUID player, String playerName, String key, int levels, long day, long nowMillis) {
+        String gate = tradingRefusal();
+        if (gate != null) return TradeOutcome.refuse(gate);
+        Double quote = bookQuote(key);
+        if (quote == null) return TradeOutcome.refuse(key + " is not traded here.");
+        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
+        double credit = levels * unit;
+        boolean real = realMoneyLeg();
+        if (real) {
+            if (!economy.deposit(player, credit)) {
+                return TradeOutcome.refuse("The payment failed — sale cancelled, levels restored.");
+            }
+        } else {
+            store.ledgerCredit(player, credit);
+        }
+        store.addSoldToday(player, day, credit);
+        store.shadowExport(key, levels);
+        recordTrend(key, levels, false);
+        double balanceAfter = real ? economy.balance(player) : store.ledgerBalance(player);
+        if (real) store.refreshKnownBalance(player, balanceAfter, nowMillis);
+        store.logTrade(new SharedMarketStore.TradeLogEntry(day, playerName, player.toString(), key, levels, unit, credit, balanceAfter));
+        store.save();
+        emit(MarketEvent.TRADE_SELL, data(
+                "player", player.toString(), "name", playerName, "item", key,
+                "qty", String.valueOf(levels), "unit", EventData.num(unit), "total", EventData.num(credit),
+                "real", real ? "1" : "0", "day", String.valueOf(day),
+                "shadow-after", EventData.num(store.shadowQty(key)),
+                "balance-after", EventData.num(balanceAfter),
+                "sold-day", String.valueOf(day), "sold-today-after", EventData.num(store.soldToday(player, day))), nowMillis);
+        return new TradeOutcome(true, null, levels, unit, credit, balanceAfter, real);
+    }
 }

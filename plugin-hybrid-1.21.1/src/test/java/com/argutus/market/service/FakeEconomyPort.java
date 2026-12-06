@@ -15,6 +15,7 @@ final class FakeEconomyPort implements EconomyPort {
     boolean depositOk = true;
     boolean withdrawOk = true;
     final Map<String, LiveEntry> table = new LinkedHashMap<>();
+    final Map<String, LiveEntry> enchantTable = new LinkedHashMap<>();
     final Map<UUID, Double> balances = new HashMap<>();
     final List<String> deposits = new ArrayList<>();
     final List<String> withdrawals = new ArrayList<>();
@@ -31,6 +32,10 @@ final class FakeEconomyPort implements EconomyPort {
 
     @Override public Map<String, LiveEntry> liveEntries() {
         return live ? table : Map.of();
+    }
+
+    @Override public Map<String, LiveEntry> liveEnchantEntries() {
+        return live ? enchantTable : Map.of();
     }
 
     @Override public double buyScale() { return buyScale; }

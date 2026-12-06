@@ -11,7 +11,7 @@ replaced by seams:
 | `MarketPriceHook` (reads DivinityEconomy files) | `economy/DivinityEconomyPort` behind `EconomyPort` |
 | `VaultEconomyHook` balances | `EconomyPort` balance/deposit/withdraw |
 | TownStore epoch day | host-supplied epoch day (config `day-zone`) |
-| Hub GUI | none in 0.1.0 — text commands only |
+| Hub GUI | gui/MarketHub (§M13) — since 0.2.0 |
 
 ## §M1 Purpose and provenance
 
@@ -355,6 +355,11 @@ the shipped jar's plugin.yml):
 | `/search` | command `listitems`, `<item> <order type> [page]` |
 | `/sendcash` | `<player> <amount>` — a Vault transfer in every mode; in promoted mode it draws on the promoted book |
 | `/xpbuy` `/xpsell` | §M12 |
+| `/ebuy` `/esell` | `<enchant> <levels>` on the held item, two-step confirm (§M15) |
+| `/esellall` | strip every enchant on the held item, two-step confirm (§M15) |
+| `/evalue` | `<enchant> <levels>` |
+| `/einfo` | per-level book quote |
+| `/ehandvalue` | the held item's enchants, valued |
 | admin `/editbal` `/setbal` `/clearbal` | balance admin (ledger/promoted modes), two-step confirm |
 | admin `/setvalue` (alias `setprice`), `/setstock` | against the price book |
 
@@ -368,11 +373,33 @@ Argutus' identical commands are understudies (namespaced fallback) and
 take over the bare names the moment Divinity is absent. Never fight
 Divinity for a live command.
 
-**Divinity-only surfaces with no Argutus equivalent in 0.1.0** (named
-plainly): the enchant market (`ebuy`, `esell`, `evalue`, `einfo`,
-`esellall`, `ehandvalue`), economy mail (`readmail`, `clearmail`),
-`ehelp`. If Divinity dies forever, those surfaces die with it in this
-version.
+**The GUI hub (0.2.0)** — the last surface the NPCs built-in had and
+the standalone lacked; parity with the NPCs hub is now complete.
+`/backupmarket` with no args and `/market gui` open a chest hub in
+the board language players already know: a paged item grid priced
+from the shared book under a balance header, a quantity view with
+buy/sell ladders, sell-hand and sell-all tiles on the board face,
+and tiles into the XP view (§M12) and the enchant view (§M15). One
+deliberate divergence: where the NPCs hub traded on the quantity
+click, the hub judges and ARMS on the quantity click and executes
+on a confirm tile — the house two-step law binds the GUI exactly
+as it binds text. All trades flow through MarketService's
+judge/execute paths (same caps, same event log), and the
+`market.trading-enabled` gate binds the GUI exactly as commands:
+gate off, the hub opens browse-only — quotes visible, no confirm
+tile renders, and every trade click answers with the mirror-mode
+refusal. Rendering discipline: an entry the platform cannot
+materialize as an item stack shows as a named placeholder tile
+(paper) with its key and quotes and stays tradeable by click where
+the underlying item can exist; an unrenderable key never crashes
+the hub. Grid, pagination, quote formatting, and click→action
+mapping live in the Bukkit-free logic/HubGrid; the inventory
+listener only translates clicks.
+
+**Divinity-only surfaces with no Argutus equivalent** (named
+plainly): economy mail (`readmail`, `clearmail`) and `ehelp` — the
+last gap, left by Tyler's order (2026-12-06). If Divinity dies
+forever, those surfaces die with it.
 
 ## §M14 Config reference (abridged)
 
@@ -390,3 +417,70 @@ gate; FALSE = mirror mode); `federation.trend-window-minutes`,
 `price-feed.enabled`, `price-feed.relays`, `price-feed.move-threshold-percent`,
 `price-feed.interval-minutes`; `xp-market.enabled`, `xp-market.seed-price`;
 `day-zone`. Every server-specific value is config; defaults are neutral.
+
+## §M15 The enchant market (0.2.0)
+
+Divinity's enchant desk, ported on the same disciplines as the item
+market. Tyler's order (2026-12-06): the enchant market joins;
+economy mail stays Divinity-only (§M13's gap list is now mail and
+`ehelp` only).
+
+**Commodity class.** Enchants are a distinct class in the same book
+under their own key space, `enchant:<path>` (a namespace-carrying
+path keeps its namespace: `enchant:somemod:rage`). The keys never
+collide with item keys or the XP key, and item surfaces (search,
+sellall, tab completion, the hub board) exclude them — the enchant
+desk is their only surface. Being colon keys, the store prices them
+from the REFERENCE book (§M5) exactly like modded items: shadow
+seeded at the reference seed quantity, the same mimic curve learning
+from real trade volume.
+
+**Basis.** The port reads Divinity's `enchants.yml` beside
+`materials.yml`, the same file-basis pattern (§M6): same tolerant
+parse (PRICE / QUANTITY / ELASTICITY / ALLOWED, case-insensitive,
+optional wrapping section), names bridged by lower-casing
+(SHARPNESS → `enchant:sharpness`). The host's basis refresh folds
+the live table into the reference basis — Divinity's price wins for
+every enchant it prices; the config reference table or the scrap
+default covers enchants Divinity never priced; the last-good table
+is kept across an outage, so the basis does not fall to scrap the
+moment Divinity goes dark. The up-but-priceless condition (a table
+carrying ALLOWED+QUANTITY and no PRICE — the hybrid server's
+Divinity files) parses to no basis from Divinity, exactly as
+materials; the sister instance's priced snapshot covers the shared
+book meanwhile. Divinity's own alias table is not read: a name that
+lower-cases onto no registry enchant never resolves at the trade
+layer.
+
+**Access class.** Enchants are Divinity-priced commodities, so they
+take the vanilla items' rule: while Divinity lives, its own enchant
+desk answers (this surface is the understudy, per the §M13
+collision rule) and `enchantGateError` refuses here; the desk trades
+in OUTAGE (ledger money) and PROMOTED (real money). The master
+trading gate binds it like every trade surface.
+
+**Held-item model.** Buying applies enchant levels to the held
+item; selling strips them; `/ehandvalue` values the held item's
+enchants. The service layer is Bukkit-free and judges on
+(current level, max level) integers; the callers (text doors, the
+hub's enchant view) read/apply/strip the item and restore on
+refusal, in the items order (strip first, money second, restore on
+a failed payment). Enchanted books carry theirs as stored enchants.
+
+**Refusals are total** for the classes where a partial trade would
+lie: insufficient funds, the enchant not on the item (or fewer
+levels than asked), levels that would pass the item's max level,
+and a book stock shortfall. The daily sell cap slices, exactly as
+item sells slice; per-trade levels are bounded by
+`backup-market.max-qty`, as items are.
+
+**Surface.** `/ebuy <enchant> <levels>`, `/esell <enchant>
+<levels>`, `/esellall`, `/evalue <enchant> <levels>`, `/einfo
+<enchant>`, `/ehandvalue` (§M13 table), two-step confirm
+throughout; and the hub's enchant view: held-item summary, a paged
+enchant list with per-level quotes, the levels ladder with the
+same confirm tile, and a strip-all tile mirroring `/esellall`'s
+two-click arm. Every enchant trade lands in the trade log and the
+event log as a TRADE_BUY / TRADE_SELL act under its enchant key,
+and the book — enchant prices included — is shared cross-server
+(§M8) and broadcast on the price feed (§M10).

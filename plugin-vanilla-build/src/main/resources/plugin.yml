@@ -1,5 +1,5 @@
 name: ArgutusMarket
-version: 0.1.2
+version: 0.2.0
 main: com.argutus.market.ArgutusMarket
 api-version: '1.21'
 author: Gord (for Argutus Gaming)
@@ -7,12 +7,12 @@ description: ArgutusMarket - the market layer standalone. A snapshot-cache price
 softdepend: [Vault, DivinityEconomy]
 commands:
   backupmarket:
-    description: The backup market - prices and trading against the Divinity price book (the primary command; identical to the ArgutusNPCs built-in)
-    usage: /backupmarket [balance|info|buy|sell]
+    description: The backup market - prices and trading against the Divinity price book (the primary command; identical to the ArgutusNPCs built-in). With no args it opens the market hub GUI.
+    usage: /backupmarket [balance|info|buy|sell|gui]
     permission: argutusmarket.use
   market:
-    description: Alias surface for /backupmarket - the same handlers, plus status and admin tooling
-    usage: /market [status|price|buy|sell|balance|handback|rebuild]
+    description: Alias surface for /backupmarket - the same handlers, plus status and admin tooling. The gui subcommand opens the market hub.
+    usage: /market [status|price|buy|sell|balance|gui|handback|rebuild]
     permission: argutusmarket.use
   # The DivinityEconomy parity set (§M5): Divinity's own names and
   # shapes. While Divinity is installed its registrations answer
@@ -80,6 +80,30 @@ commands:
   xpsell:
     description: Sell experience points to the book (Divinity parity, XP market)
     usage: /xpsell <amount>
+    permission: argutusmarket.use
+  ebuy:
+    description: Buy enchant levels onto the item in your hand (Divinity parity, enchant market)
+    usage: /ebuy <enchant> <levels>
+    permission: argutusmarket.use
+  esell:
+    description: Sell enchant levels from the item in your hand (Divinity parity, enchant market)
+    usage: /esell <enchant> <levels>
+    permission: argutusmarket.use
+  esellall:
+    description: Strip every enchant from the item in your hand and sell the levels (Divinity parity, enchant market)
+    usage: /esellall
+    permission: argutusmarket.use
+  evalue:
+    description: What levels of an enchant are worth at the book (Divinity parity, enchant market)
+    usage: /evalue <enchant> <levels>
+    permission: argutusmarket.use
+  einfo:
+    description: The book's per-level quote for an enchant (Divinity parity, enchant market)
+    usage: /einfo <enchant>
+    permission: argutusmarket.use
+  ehandvalue:
+    description: What the enchants on the item in your hand are worth (Divinity parity, enchant market)
+    usage: /ehandvalue
     permission: argutusmarket.use
   editbal:
     description: (Admin) Adjust a balance by a delta in outage/forever modes

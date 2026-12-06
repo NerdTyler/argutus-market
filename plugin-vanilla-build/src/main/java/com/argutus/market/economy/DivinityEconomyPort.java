@@ -30,6 +30,14 @@ import java.util.logging.Logger;
  *        Re-read whenever its mtime moves.
  *    <plugins>/DivinityEconomy/config.yml — the buy/sell price
  *        scales player trades apply, when present.
+ *    <plugins>/DivinityEconomy/enchants.yml — the enchant
+ *        market's table (§M15), same per-entry shape; read the
+ *        same way, re-read on mtime. Its names bridge onto the
+ *        market's enchant keys by lower-casing (SHARPNESS →
+ *        enchant:sharpness) — the materials bridge, one level
+ *        down. Divinity's own alias table (enchantAliases.yml)
+ *        is NOT read: a name that lower-cases onto no registry
+ *        enchant simply never resolves at the trade layer.
  *  LIVENESS is the PLUGIN's state, never the file's: a disabled
  *  DivinityEconomy leaves its data folder behind with frozen
  *  prices, and the outage mode must engage exactly then.
@@ -46,10 +54,14 @@ public final class DivinityEconomyPort implements EconomyPort {
     private final Logger logger;
     private final File marketFile;
     private final File configFile;
+    private final File enchantFile;
     private Map<String, LiveEntry> entries = Map.of();
+    private Map<String, LiveEntry> enchantEntries = Map.of();
     private long marketMtime = -1;
     private long configMtime = -1;
+    private long enchantMtime = -1;
     private boolean parsedOnce;
+    private boolean enchantParsedOnce;
     private double buyScale = 1.0;
     private double sellScale = 1.0;
 
@@ -58,6 +70,7 @@ public final class DivinityEconomyPort implements EconomyPort {
         File dir = new File(host.getDataFolder().getParentFile(), "DivinityEconomy");
         this.marketFile = new File(dir, "materials.yml");
         this.configFile = new File(dir, "config.yml");
+        this.enchantFile = new File(dir, "enchants.yml");
     }
 
     // ------------------------------------------------------------ liveness
@@ -95,6 +108,14 @@ public final class DivinityEconomyPort implements EconomyPort {
         if (!marketLive()) return Map.of();
         refresh();
         return entries;
+    }
+
+    /** The live enchant table (enchant book keys) — the §M15 basis source; empty while Divinity is down, or while its enchants.yml carries no priced entries (the up-but-priceless condition, exactly as materials). */
+    @Override
+    public Map<String, LiveEntry> liveEnchantEntries() {
+        if (!marketLive()) return Map.of();
+        refreshEnchants();
+        return enchantEntries;
     }
 
     /** Divinity's buy price scale for player trades (1.0 when its config doesn't carry one). */
@@ -178,6 +199,55 @@ public final class DivinityEconomyPort implements EconomyPort {
             Double qty = num(s, "QUANTITY");
             Double elas = num(s, "ELASTICITY");
             out.put(key.toUpperCase(Locale.ROOT),
+                    new LiveEntry(price, qty == null ? 0 : qty, elas == null ? 0 : elas));
+        }
+        return out;
+    }
+
+    private void refreshEnchants() {
+        if (!enchantFile.isFile()) { enchantEntries = Map.of(); enchantMtime = -1; return; }
+        long mt = enchantFile.lastModified();
+        if (mt == enchantMtime && enchantParsedOnce) return;
+        try {
+            Map<String, LiveEntry> parsed = parseEnchants(YamlConfiguration.loadConfiguration(enchantFile));
+            if (!parsed.isEmpty()) {
+                enchantEntries = parsed;
+                enchantMtime = mt;
+                enchantParsedOnce = true;
+            }
+        } catch (RuntimeException tornRead) {
+            // Divinity mid-save: keep the last good table; the next pass re-reads.
+        }
+    }
+
+    /**
+     * Tolerant parse of the enchant table (§M15): the same
+     * per-entry shape as materials (PRICE / QUANTITY / ELASTICITY
+     * / ALLOWED, case-insensitive fields, an optional wrapping
+     * section), bridged onto the market's enchant keys by
+     * lower-casing the entry name under the {@code enchant:}
+     * prefix. An entry needs a PRICE — a file carrying
+     * ALLOWED+QUANTITY and no PRICE (Divinity-on-Mohist) parses
+     * to an empty table, which the caller reads as "no basis
+     * from Divinity", never as an outage.
+     */
+    static Map<String, LiveEntry> parseEnchants(YamlConfiguration y) {
+        ConfigurationSection root = y.getConfigurationSection("enchants");
+        if (root == null) root = y.getConfigurationSection("market");
+        if (root == null) root = y.getConfigurationSection("items");
+        if (root == null) root = y.getConfigurationSection("prices");
+        if (root == null) root = y;
+        Map<String, LiveEntry> out = new LinkedHashMap<>();
+        for (String key : root.getKeys(false)) {
+            ConfigurationSection s = root.getConfigurationSection(key);
+            if (s == null) continue;
+            Double price = num(s, "PRICE");
+            if (price == null) continue;
+            Boolean allowed = bool(s, "ALLOWED");
+            if (Boolean.FALSE.equals(allowed)) continue;
+            Double qty = num(s, "QUANTITY");
+            Double elas = num(s, "ELASTICITY");
+            out.put("enchant:" + key.toLowerCase(Locale.ROOT),
                     new LiveEntry(price, qty == null ? 0 : qty, elas == null ? 0 : elas));
         }
         return out;
