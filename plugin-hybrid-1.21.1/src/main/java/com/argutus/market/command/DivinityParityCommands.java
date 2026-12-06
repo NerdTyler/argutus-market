@@ -131,6 +131,7 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
 
     private void sendcash(Player p, String[] args, String label) {
         if (args.length < 2) { p.sendMessage("§eUsage: /" + label + " <player> <amount>"); return; }
+        if (!service.tradingEnabled()) { p.sendMessage("§c" + MarketService.TRADING_OFF_REFUSAL); return; }
         if (service.state() == MarketService.State.CLOSED) { p.sendMessage("§cThe market is closed — no economy is running."); return; }
         OfflinePlayer target = Bukkit.getOfflinePlayer(args[0]);
         if (target == null || (!target.hasPlayedBefore() && !target.isOnline())) { p.sendMessage("§cNo such player: " + args[0]); return; }
@@ -224,6 +225,7 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
     }
 
     private void sellall(Player p, String[] args, String label) {
+        if (!service.tradingEnabled()) { p.sendMessage("§c" + MarketService.TRADING_OFF_REFUSAL); return; }
         List<String> include = new ArrayList<>();
         List<String> exclude = new ArrayList<>();
         for (String a : args) {

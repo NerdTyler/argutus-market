@@ -90,6 +90,7 @@ public final class MarketService {
     private final LifecycleHook hook;
     private final EventLogPort events;
     private State state = State.CLOSED;
+    private boolean tradingEnabled = true;
     private long lastSweepMillis = 0;
 
     public MarketService(SharedMarketStore store, EconomyPort economy, Settings settings, Logger logger, LifecycleHook hook) {
@@ -130,6 +131,33 @@ public final class MarketService {
     }
 
     public State state() { return state; }
+
+    // ------------------------------------------------------------ the master trading gate (mirror deployments)
+
+    /** The refusal every trade path returns while the trading gate is off — plain, and the same at every door. */
+    public static final String TRADING_OFF_REFUSAL =
+            "Argutus Market is mirroring — trading still runs through the live market for now.";
+
+    /**
+     * The master trading gate (config {@code market.trading-enabled},
+     * default TRUE — a fresh install trades out of the box). A
+     * MIRROR deployment turns it off: mirroring, the balance
+     * sweeps, the price feed, federation and promotion evaluation
+     * all keep running (the mirror stays warm, and if Divinity
+     * dies the promotion still fires — status then reports
+     * promoted-but-gated), but every trade execution choke point
+     * in this class refuses BEFORE any state is touched. A
+     * refusal is not an economic act: no balance, ledger, book,
+     * or event-log entry moves. Without this gate a mirror
+     * deployment would trade modded items in real money alongside
+     * the live market — two modded markets, two books.
+     */
+    public void setTradingEnabled(boolean enabled) { this.tradingEnabled = enabled; }
+
+    public boolean tradingEnabled() { return tradingEnabled; }
+
+    /** The gate refusal, or null when trading is on. Checked FIRST in every judge/execute/transfer core below. */
+    private String tradingRefusal() { return tradingEnabled ? null : TRADING_OFF_REFUSAL; }
 
     public boolean economyLive() { return economy.marketLive(); }
 
@@ -362,6 +390,8 @@ public final class MarketService {
     // ------------------------------------------------------------ trades (money cores; the command layer moves items)
 
     public Judgement judgeBuy(UUID player, String key, int wantQty) {
+        String gate = tradingRefusal();
+        if (gate != null) return Judgement.refuse(gate);
         Double quote = bookQuote(key);
         if (quote == null) return Judgement.refuse(key + " is not traded here (no snapshot entry, no reference basis).");
         int qty = BackupMarketMath.buyQtyBounded(Math.min(wantQty, settings.maxQty()), store.shadowQty(key));
@@ -410,6 +440,8 @@ public final class MarketService {
     }
 
     public Judgement judgeSell(UUID player, String key, int wantQty, int heldQty, long day) {
+        String gate = tradingRefusal();
+        if (gate != null) return Judgement.refuse(gate);
         Double quote = bookQuote(key);
         if (quote == null) return Judgement.refuse(key + " is not traded here (no snapshot entry, no reference basis).");
         int qty = Math.min(Math.min(wantQty, heldQty), settings.maxQty());
@@ -427,6 +459,8 @@ public final class MarketService {
      * straight back when this returns a refusal (the NPCs order).
      */
     public TradeOutcome executeSellMoney(UUID player, String playerName, String key, int qty, long day, long nowMillis) {
+        String gate = tradingRefusal();
+        if (gate != null) return TradeOutcome.refuse(gate);
         Double quote = bookQuote(key);
         if (quote == null) return TradeOutcome.refuse(key + " is not traded here.");
         double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
@@ -555,6 +589,8 @@ public final class MarketService {
      * first: a payment lands whole or not at all.
      */
     public TransferResult transfer(UUID from, String fromName, UUID to, String toName, double amount, long day, long nowMillis) {
+        String gate = tradingRefusal();
+        if (gate != null) return new TransferResult(false, gate, 0, 0);
         if (amount <= 0) return new TransferResult(false, "Amount must be positive.", 0, 0);
         if (from.equals(to)) return new TransferResult(false, "You cannot pay yourself.", 0, 0);
         boolean real = realMoneyLeg();
@@ -649,6 +685,8 @@ public final class MarketService {
      * — no partial fills (§M12): the full amount or nothing.
      */
     public Judgement judgeXpBuy(UUID player, int points) {
+        String gate = tradingRefusal();
+        if (gate != null) return Judgement.refuse(gate);
         Double quote = xpQuote();
         if (quote == null) return Judgement.refuse("Experience is not priced in the book right now.");
         if (points <= 0) return Judgement.refuse("Amount must be positive.");
@@ -690,6 +728,8 @@ public final class MarketService {
 
     /** Judge an XP sell: the player's own points are the stock; the daily cap refuses rather than slices (§M12 total refusals). */
     public Judgement judgeXpSell(UUID player, int points, int playerXpPoints, long day) {
+        String gate = tradingRefusal();
+        if (gate != null) return Judgement.refuse(gate);
         Double quote = xpQuote();
         if (quote == null) return Judgement.refuse("Experience is not priced in the book right now.");
         if (points <= 0) return Judgement.refuse("Amount must be positive.");
@@ -706,6 +746,8 @@ public final class MarketService {
 
     /** Execute an XP sell's money + book side; the caller deducts the points first and restores them on refusal (the items order). */
     public TradeOutcome executeXpSellMoney(UUID player, String playerName, int points, long day, long nowMillis) {
+        String gate = tradingRefusal();
+        if (gate != null) return TradeOutcome.refuse(gate);
         Double quote = xpQuote();
         if (quote == null) return TradeOutcome.refuse("Experience is not priced in the book right now.");
         double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());

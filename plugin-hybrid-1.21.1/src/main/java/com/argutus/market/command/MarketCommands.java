@@ -86,6 +86,12 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
     private void status(Player p) {
         p.sendMessage("§6=== Argutus Market ===");
         p.sendMessage("§7State: §f" + service.state());
+        p.sendMessage("§7Trading: §f" + (service.tradingEnabled()
+                ? "enabled"
+                : "OFF — mirror mode: this market mirrors and broadcasts, trading still runs through the live market"));
+        if (!service.tradingEnabled() && service.state() == MarketService.State.PROMOTED) {
+            p.sendMessage("§cPromoted but gated: §fthis market IS the economy (forever mode), yet trading stays off until market.trading-enabled is set true.");
+        }
         p.sendMessage("§7Economy: §f" + (service.state() == MarketService.State.PROMOTED
                 ? "this market IS the economy (forever mode)"
                 : service.economyLive() ? "DivinityEconomy live" : "DivinityEconomy DOWN"));

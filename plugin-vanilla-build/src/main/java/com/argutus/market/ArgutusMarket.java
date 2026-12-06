@@ -95,6 +95,14 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
             @Override public void onPromoted() { registerPromotedEconomy(); }
             @Override public void onHandback() { unregisterPromotedEconomy(); }
         }, events);
+        // The master trading gate (config market.trading-enabled,
+        // default TRUE): a MIRROR deployment sets it false and
+        // then mirrors + broadcasts with every trade refused,
+        // while the live market keeps the trading job (§M7).
+        service.setTradingEnabled(getConfig().getBoolean("market.trading-enabled", true));
+        if (!service.tradingEnabled()) {
+            getLogger().warning("ArgutusMarket: market.trading-enabled is FALSE — MIRROR MODE: this instance mirrors DivinityEconomy, sweeps balances, and broadcasts its price book, but every trade refuses; trading still runs through the live market.");
+        }
         service.onStartup(System.currentTimeMillis());
 
         var rebuilds = new RebuildManager(store, service, sharedDir,

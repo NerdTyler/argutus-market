@@ -80,7 +80,8 @@ Two continuous shadow books: **prices** (§M3 snapshots) and **balances**
 default 5 minutes, plus a sweep on plugin disable).
 
 - **MIRRORING** — Divinity live. Books mirror; modded items trade in real
-  money; vanilla items are Divinity's own market.
+  money (with the trading gate on — see below); vanilla items are
+  Divinity's own market.
 - **OUTAGE** — Divinity down. The §51 ledger market opens for vanilla
   items; modded trading continues in the ledger. Outage mode has **no
   expiry**.
@@ -99,6 +100,23 @@ default 5 minutes, plus a sweep on plugin disable).
   the market cannot invent prices or balances and stays closed. A price
   book alone (e.g. a federated seed) is never a promotion basis — only
   money history is.
+
+**The master trading gate (0.1.1)** — config `market.trading-enabled`,
+default **TRUE**: a fresh install trades out of the box. Set FALSE, the
+market runs in **mirror mode**, the deployment shape for standing
+alongside a live market that still holds the trading job (on Argutus:
+ArgutusNPCs' built-in backup market, until the switchover): mirroring,
+balance sweeps, price snapshots, the public price feed, federation, and
+promotion evaluation all keep running — the mirror stays warm — but
+every trade path (item buys/sells, sellall, hand trades, the XP market,
+`/sendcash`, the `/backupmarket` + `/market` trade paths) refuses at the
+MarketService execution choke points with one plain message and mutates
+nothing: a refusal is not an economic act, so no balance, ledger, book,
+or event-log entry moves. Promotion still fires under the gate if
+Divinity dies; `/market status` then reports the state plainly as
+promoted-but-gated. Without the gate, a mirroring instance would trade
+modded items in real money next to the live market — two modded markets
+running against separate books.
 
 ## §M8 Cross-server: one book, two doors
 
@@ -334,7 +352,8 @@ version.
 ## §M14 Config reference (abridged)
 
 `market.book-source` (seed|follow|own), `market.upstream-npub`,
-`market.upstream-relays`; `federation.trend-window-minutes`,
+`market.upstream-relays`, `market.trading-enabled` (the §M7 master
+gate; FALSE = mirror mode); `federation.trend-window-minutes`,
 `federation.max-influence-percent`, `federation.per-reporter-volume-cap`,
 `federation.denylist`, `federation.behavior.*` (the §M11 ladder);
 `shared-store.path`; `price-book.snapshot-retention-days`,

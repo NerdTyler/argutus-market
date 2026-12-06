@@ -27,6 +27,19 @@ market:
   # While DivinityEconomy is live locally its snapshots own the
   # book regardless — federation fills a book Divinity never priced.
   book-source: seed
+  # The master trading gate (§M7). TRUE (default): this market
+  # trades — a fresh install trades out of the box. FALSE:
+  # MIRROR MODE — the market still mirrors DivinityEconomy,
+  # sweeps balances, snapshots prices, broadcasts its public
+  # price feed, federates, and PROMOTES if Divinity dies, but
+  # every trade (item buys/sells, sellall, hand trades, the XP
+  # market, /sendcash) refuses cleanly and moves nothing: no
+  # balance, ledger, book, or event-log entry. Deployments
+  # that mirror alongside a live market — e.g. while another
+  # plugin still holds the trading job — run FALSE until the
+  # switchover, so two markets never trade the same items
+  # against separate books.
+  trading-enabled: true
   # The upstream market's npub. PUBLISH-TIME VALUE: the Argutus
   # main market's npub goes here as the shipped default (filled
   # in when that identity exists at publish/deploy time). Until
