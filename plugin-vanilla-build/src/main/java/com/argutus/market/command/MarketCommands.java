@@ -100,6 +100,9 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
         p.sendMessage("§7Price feed: §f" + plugin.feedStatusLine());
         p.sendMessage("§7Book source: §f" + plugin.bookSourceLine());
         plugin.federationMemberLines().forEach(p::sendMessage);
+        // The shared book is the truth (§M8): show the sister
+        // instance's snapshot day, not a stale in-memory view (0.1.2).
+        service.store().reloadBookIfChanged();
         var latest = service.store().latest();
         p.sendMessage("§7Book: §f" + service.store().tradeableKeys().size() + " items"
                 + (latest == null ? "" : ", snapshot day " + latest.day()));

@@ -5,6 +5,8 @@ import com.argutus.market.event.Json;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 
 /**
@@ -27,6 +29,13 @@ import java.util.logging.Logger;
  * replaceable document, so relays keep the CURRENT book, not a
  * history. Updates publish when any quote moves beyond the
  * configured threshold, or on the configured interval.
+ *
+ * THREADING (0.1.2): signing and publishing BLOCK (WebSocket
+ * round trips; a bunker signer is itself a network round trip),
+ * and callers run on the server thread — so both happen inside
+ * the DISPATCH executor, never on the caller. The host passes
+ * its plugin-owned async executor; the no-executor constructor
+ * runs on the caller, for tests and embeddings only.
  */
 public final class PriceFeed {
 
@@ -39,39 +48,56 @@ public final class PriceFeed {
     private final long intervalMillis;
     private final double moveThresholdFraction;
     private final Logger logger;
-    private Map<String, Double> lastPrices = Map.of();
-    private long lastPublishMillis = 0;
+    private final Executor dispatch;
+    private volatile Map<String, Double> lastPrices = Map.of();
+    private volatile long lastPublishMillis = 0;
 
     public PriceFeed(NostrSigner signer, NostrTransport transport, boolean enabled,
                      long intervalMillis, double moveThresholdPercent, Logger logger) {
+        this(signer, transport, enabled, intervalMillis, moveThresholdPercent, logger, Runnable::run);
+    }
+
+    public PriceFeed(NostrSigner signer, NostrTransport transport, boolean enabled,
+                     long intervalMillis, double moveThresholdPercent, Logger logger, Executor dispatch) {
         this.signer = signer;
         this.transport = transport;
         this.enabled = enabled;
         this.intervalMillis = intervalMillis;
         this.moveThresholdFraction = Math.max(0, moveThresholdPercent) / 100.0;
         this.logger = logger;
+        this.dispatch = dispatch == null ? Runnable::run : dispatch;
     }
 
     public boolean enabled() { return enabled; }
 
-    /** The kind-0 profile: the market presenting itself. Published on enable; replaceable, so re-publishing is harmless. */
+    /** The kind-0 profile: the market presenting itself. Published on enable; replaceable, so re-publishing is harmless. Dispatched — never blocks the caller. */
     public void publishProfile() {
         if (!enabled) return;
-        Map<String, Object> profile = new LinkedHashMap<>();
-        profile.put("name", "Argutus Market");
-        profile.put("about", "A Minecraft market's price book, posted live. Prices and book state only — follow for quotes.");
-        NostrEvents.SignedEvent e = signer.signEvent(System.currentTimeMillis() / 1000,
-                0, List.of(), Json.writeObject(profile));
-        if (transport.publish(e.toJson())) {
-            logger.info("ArgutusMarket: published the market's Nostr profile (npub " + signer.npub() + ").");
+        try {
+            dispatch.execute(() -> {
+                Map<String, Object> profile = new LinkedHashMap<>();
+                profile.put("name", "Argutus Market");
+                profile.put("about", "A Minecraft market's price book, posted live. Prices and book state only — follow for quotes.");
+                NostrEvents.SignedEvent e = signer.signEvent(System.currentTimeMillis() / 1000,
+                        0, List.of(), Json.writeObject(profile));
+                if (transport.publish(e.toJson())) {
+                    logger.info("ArgutusMarket: published the market's Nostr profile (npub " + signer.npub() + ").");
+                }
+            });
+        } catch (RuntimeException rejected) {
+            logger.warning("ArgutusMarket price feed: dispatch refused the profile publish — the feed retries with the book.");
         }
     }
 
     /**
      * Publish the current book when it is due: the interval has
      * elapsed, or any quote moved at least the threshold since
-     * the last publication (or the quoted set changed). Returns
-     * true when a publication happened.
+     * the last publication (or the quoted set changed). The
+     * due/moved decision is made on the caller; the sign +
+     * publish is DISPATCHED (it blocks) and the publication
+     * bookkeeping lands when a relay accepts. Returns true when
+     * a publication was dispatched (with a same-thread executor,
+     * when it was accepted).
      */
     public boolean maybePublish(List<Quote> quotes, String state, long day, long nowMillis) {
         if (!enabled) return false;
@@ -103,17 +129,27 @@ public final class PriceFeed {
         items.append('}');
         String content = "{\"app\":\"argutus-market\",\"kind\":\"price-book\",\"day\":" + day
                 + ",\"state\":" + Json.writeString(state) + ",\"items\":" + items + "}";
-        NostrEvents.SignedEvent e = signer.signEvent(nowMillis / 1000,
-                NostrEvents.KIND_APP_DATA,
-                List.of(List.of("d", "price-book"), List.of("t", "argutus-market")),
-                content);
-        boolean accepted = transport.publish(e.toJson());
-        if (accepted) {
-            lastPrices = prices;
-            lastPublishMillis = nowMillis;
-            logger.fine("ArgutusMarket price feed: published the book (" + quotes.size() + " items, day " + day + ").");
+        AtomicReference<Boolean> accepted = new AtomicReference<>();
+        try {
+            dispatch.execute(() -> {
+                NostrEvents.SignedEvent e = signer.signEvent(nowMillis / 1000,
+                        NostrEvents.KIND_APP_DATA,
+                        List.of(List.of("d", "price-book"), List.of("t", "argutus-market")),
+                        content);
+                boolean ok = transport.publish(e.toJson());
+                if (ok) {
+                    lastPrices = prices;
+                    lastPublishMillis = nowMillis;
+                    logger.fine("ArgutusMarket price feed: published the book (" + quotes.size() + " items, day " + day + ").");
+                }
+                accepted.set(ok);
+            });
+        } catch (RuntimeException rejected) {
+            logger.warning("ArgutusMarket price feed: dispatch refused a book publish — it retries on the next pass.");
+            return false;
         }
-        return accepted;
+        Boolean done = accepted.get();
+        return done == null || done;
     }
 
     private static String num(double v) {

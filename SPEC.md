@@ -101,6 +101,19 @@ default 5 minutes, plus a sweep on plugin disable).
   book alone (e.g. a federated seed) is never a promotion basis — only
   money history is.
 
+**Snapshot diagnostics (0.1.2).** The daily snapshot pass distinguishes
+three conditions and logs each ONLY on entering it (and on recovery):
+Divinity absent (unreachable — keep the previous snapshot); Divinity
+present but its price table carrying no priced entries (a distinct,
+honest line — Divinity-on-Mohist ships a materials.yml with
+ALLOWED+QUANTITY and no PRICE fields, which is an empty table, not an
+outage); and snapshots recording. The pass reads the SHARED book
+first: when the sister instance already holds today's snapshot,
+mirroring is satisfied silently and the state stays MIRRORING,
+whatever this server's own Divinity carries. `/market status` and the
+public feed likewise read the shared book (reloaded on change), never
+a stale in-memory view.
+
 **The master trading gate (0.1.1)** — config `market.trading-enabled`,
 default **TRUE**: a fresh install trades out of the box. Set FALSE, the
 market runs in **mirror mode**, the deployment shape for standing
@@ -148,7 +161,19 @@ tables, balance tables) at full double precision, so a replay rebuilds
 Two implementations behind `EventLogPort`: a **file log** (default; one
 JSONL file per instance in the shared events directory) and a **Nostr
 log** (kind **30078**, NIP-78 application data; content = the event
-payload as JSON; signed with the market identity, §M10). The log
+payload as JSON; signed with the market identity, §M10).
+
+**Threading (0.1.2).** Relay transports block (WebSocket round trips
+with bounded timeouts), so no transport is ever touched from the
+server thread. Receipt appends dispatch their resume + sign + publish
+body onto a plugin-owned single-thread async executor (submission
+order is chain order; the chain is assigned inside the task); the
+price feed (§M10) dispatches its sign + publish the same way; and the
+federation pass (§M11) — DM fetch/send and upstream book fetches —
+runs on the async scheduler. The sync minute tick keeps only
+in-memory and local-file work (lifecycle, settlement, snapshots,
+balance sweeps). The wiring is pinned by tests: with a capturing
+executor, no transport call happens until the queue drains. The log
 **authorizes nothing**: spend/quote paths never read it. Its only reader
 is `/market rebuild` (admin, two-step): replay into a FRESH candidate
 store, diff against live, report. Promoting the candidate is a separate

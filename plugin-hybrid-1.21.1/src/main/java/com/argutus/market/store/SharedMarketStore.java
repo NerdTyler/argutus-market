@@ -146,14 +146,14 @@ public final class SharedMarketStore {
 
     // ------------------------------------------------------------ snapshots
 
-    public Snapshot latest() {
+    public synchronized Snapshot latest() {
         return snapshots.isEmpty() ? null : snapshots.get(snapshots.size() - 1);
     }
 
-    public List<Snapshot> snapshots() { return List.copyOf(snapshots); }
+    public synchronized List<Snapshot> snapshots() { return List.copyOf(snapshots); }
 
     /** Record a day's snapshot (same-day replaces) and reseed the shadow from the newest — the resync rule. */
-    public void recordSnapshot(long day, Map<String, PricePoint> entries, int retentionDays) {
+    public synchronized void recordSnapshot(long day, Map<String, PricePoint> entries, int retentionDays) {
         snapshots.removeIf(s -> s.day() == day);
         snapshots.add(new Snapshot(day, new LinkedHashMap<>(entries)));
         snapshots.sort(Comparator.comparingLong(Snapshot::day));
@@ -163,7 +163,7 @@ public final class SharedMarketStore {
     }
 
     /** Shadow := the newest snapshot's quantities. Live prices win on recovery; the next snapshot calls this. */
-    public void reseedShadow() {
+    public synchronized void reseedShadow() {
         shadow.clear();
         Snapshot s = latest();
         shadowSeedDay = s == null ? -1 : s.day();
@@ -185,7 +185,7 @@ public final class SharedMarketStore {
     }
 
     /** The mimic price for one item key, or null when the book knows no price for it (flat basis is the caller's last resort). Modded keys price from the reference book. */
-    public Double mimicPrice(String itemKey) {
+    public synchronized Double mimicPrice(String itemKey) {
         if (ItemKeys.isModdedKey(itemKey)) return referencePrice(itemKey);
         Snapshot s = latest();
         if (s == null) return null;
@@ -208,7 +208,7 @@ public final class SharedMarketStore {
      * (local volume + accepted remote volume) instead of the
      * local shadow alone. Same anchors, same overrides.
      */
-    public Double mimicPriceWithQty(String itemKey, double qty) {
+    public synchronized Double mimicPriceWithQty(String itemKey, double qty) {
         if (ItemKeys.isModdedKey(itemKey)) {
             Double basis = referenceBasis(itemKey);
             if (basis == null) return null;
@@ -224,7 +224,7 @@ public final class SharedMarketStore {
     }
 
     /** Shadow stock on hand for one item key (0 when unknown) — buys are bounded by it. Modded keys read the reference shadow (seeded until traded). */
-    public double shadowQty(String itemKey) {
+    public synchronized double shadowQty(String itemKey) {
         if (ItemKeys.isModdedKey(itemKey)) {
             return referenceShadow.getOrDefault(itemKey, REFERENCE_SEED_QTY);
         }
@@ -240,7 +240,7 @@ public final class SharedMarketStore {
     /** An export (or a player sell) of qty units adds to the shadow supply. */
     public void shadowExport(String itemKey, int qty) { adjustShadow(itemKey, qty, false); }
 
-    private void adjustShadow(String itemKey, int qty, boolean draw) {
+    private synchronized void adjustShadow(String itemKey, int qty, boolean draw) {
         if (ItemKeys.isModdedKey(itemKey)) {
             if (qty <= 0) return;
             double cur = referenceShadow.getOrDefault(itemKey, REFERENCE_SEED_QTY);
@@ -323,7 +323,7 @@ public final class SharedMarketStore {
     }
 
     /** Every key the market can quote: the snapshot's canonical names plus the reference table's registry keys. */
-    public List<String> tradeableKeys() {
+    public synchronized List<String> tradeableKeys() {
         java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
         Snapshot s = latest();
         if (s != null) out.addAll(s.entries().keySet());
@@ -607,9 +607,9 @@ public final class SharedMarketStore {
     private boolean bookSeeded;
 
     /** Whether an upstream book seed (§M11) has already been imported — a seed lands once, then the book is the operator's own. */
-    public boolean bookSeeded() { return bookSeeded; }
+    public synchronized boolean bookSeeded() { return bookSeeded; }
 
-    public void markBookSeeded() { bookSeeded = true; }
+    public synchronized void markBookSeeded() { bookSeeded = true; }
 
     // ------------------------------------------------------------ §M9 rebuild application (ONLY the admin rebuild tool calls these)
 
@@ -836,7 +836,7 @@ public final class SharedMarketStore {
     private static double dnum(Object v) { return v instanceof Number n ? n.doubleValue() : 0; }
 
     /** Load the market book (shards load lazily, per player). */
-    public void load() {
+    public synchronized void load() {
         if (!bookFile.isFile()) { bookMtime = -1; return; }
         try {
             YamlConfiguration y = YamlConfiguration.loadConfiguration(bookFile);
@@ -878,14 +878,14 @@ public final class SharedMarketStore {
      * moved), reload before reading or mutating — one book, two
      * doors, each door seeing the other's work on its next read.
      */
-    public void reloadBookIfChanged() {
+    public synchronized void reloadBookIfChanged() {
         if (!bookFile.isFile()) return;
         long mt = bookFile.lastModified();
         if (mt != bookMtime) load();
     }
 
     /** Save the market book (shards save themselves at mutation time). */
-    public void save() {
+    public synchronized void save() {
         try {
             YamlConfiguration y = new YamlConfiguration();
             bookToMap().forEach(y::set);

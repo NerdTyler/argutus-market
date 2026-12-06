@@ -37,6 +37,9 @@ import java.time.ZoneId;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * ArgutusMarket — the market layer as a standalone plugin
@@ -61,6 +64,15 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
     private FederationService federation;
     private com.argutus.market.event.nostr.NostrTransport federationTransport;
     private boolean joinRequestSent;
+    /**
+     * The plugin-owned async executor (0.1.2): EVERY blocking
+     * Nostr transport call — receipt publishes, feed publishes,
+     * federation DM fetch/send — runs here or on the async
+     * scheduler, never on the server thread. Single-threaded so
+     * dispatched work keeps submission order (the receipt chain
+     * depends on it).
+     */
+    private ExecutorService nostrExecutor;
     private ZoneId dayZone = ZoneId.systemDefault();
 
     @Override
@@ -79,6 +91,12 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         store = new SharedMarketStore(sharedDir);
         store.load();
         refreshReferenceBasis();
+
+        nostrExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "ArgutusMarket-Nostr");
+            t.setDaemon(true);
+            return t;
+        });
 
         economy = new DivinityEconomyPort(this);
         var settings = new MarketService.Settings(
@@ -145,9 +163,12 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         }
         Bukkit.getPluginManager().registerEvents(this, this);
 
-        // The minute tick: lifecycle transitions, then the mirroring
-        // passes (settlement on return, the daily price snapshot, the
-        // balance sweep on its own interval).
+        // The minute tick (SYNC — server thread): lifecycle
+        // transitions, then the mirroring passes (settlement on
+        // return, the daily price snapshot, the balance sweep on
+        // its own interval). In-memory and local-file work ONLY:
+        // nothing in this task may touch the network (0.1.2 — the
+        // transports block, and a blocked tick is a stalled server).
         Bukkit.getScheduler().runTaskTimer(this, () -> {
             long now = System.currentTimeMillis();
             refreshReferenceBasis();
@@ -158,6 +179,14 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
             });
             service.snapshotPass(dayIndex(), now);
             service.balanceSweepTick(this::gatherBalances, now);
+        }, 1200L, 1200L);
+
+        // The minute tick (ASYNC — never the server thread): the
+        // public price feed and the federation pass. Both reach
+        // the Nostr transports, whose WebSocket round trips block
+        // with bounded timeouts — that waiting belongs out here.
+        Bukkit.getScheduler().runTaskTimerAsynchronously(this, () -> {
+            long now = System.currentTimeMillis();
             publishFeed(now);
             federationTick(now);
         }, 1200L, 1200L);
@@ -173,6 +202,19 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         if (service != null) service.balanceSweepNow(this::gatherBalances, System.currentTimeMillis());
         if (store != null) store.save();
         if (federation != null) federation.saveState(federationStateFile());
+        // Drain the Nostr executor with a bound: queued receipts
+        // get their chance to land; a wedged relay cannot hang
+        // the shutdown. (The file log already holds every act —
+        // the Nostr copy is the off-box copy, never the only one.)
+        if (nostrExecutor != null) {
+            nostrExecutor.shutdown();
+            try {
+                if (!nostrExecutor.awaitTermination(10, TimeUnit.SECONDS)) nostrExecutor.shutdownNow();
+            } catch (InterruptedException ie) {
+                nostrExecutor.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /** A join is a settlement retry beat (offline deposits make it global, not just the joiner's) — the NPCs §51 discipline. */
@@ -252,7 +294,7 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
                 try { trusted.add(MarketEvent.hex(com.argutus.market.event.nostr.Bech32.keyBytes(t, "npub"))); }
                 catch (RuntimeException bad) { getLogger().warning("ArgutusMarket: ignoring unparseable nostr.trusted-pubkeys entry."); }
             }
-            logs.add(new NostrEventLog(signer, new WebSocketTransport(relays, 10_000, getLogger()), instanceId, trusted, getLogger()));
+            logs.add(new NostrEventLog(signer, new WebSocketTransport(relays, 10_000, getLogger()), instanceId, trusted, getLogger(), nostrExecutor));
             getLogger().info("ArgutusMarket nostr receipts: publishing committed events to " + relays.size() + " configured relay(s), signed by the market identity.");
         }
         return new CompositeEventLog(logs);
@@ -325,11 +367,15 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         }
         long interval = getConfig().getLong("nostr-feed.interval-minutes", 15) * 60_000L;
         double threshold = getConfig().getDouble("nostr-feed.move-threshold-percent", 1.0);
-        return new PriceFeed(signer, new WebSocketTransport(relays, 10_000, getLogger()), enabled, interval, threshold, getLogger());
+        return new PriceFeed(signer, new WebSocketTransport(relays, 10_000, getLogger()), enabled, interval, threshold, getLogger(), nostrExecutor);
     }
 
     private void publishFeed(long now) {
         if (priceFeed == null || !priceFeed.enabled()) return;
+        // The feed publishes the SHARED book (§M8): reload first, so
+        // a snapshot the sister instance just wrote is what the world
+        // sees — not this instance's stale in-memory view (0.1.2).
+        store.reloadBookIfChanged();
         java.util.List<PriceFeed.Quote> quotes = new java.util.ArrayList<>();
         var latest = store.latest();
         for (String key : store.tradeableKeys()) {

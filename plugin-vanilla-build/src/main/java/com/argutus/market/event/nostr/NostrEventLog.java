@@ -9,6 +9,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 
 /**
@@ -31,6 +33,21 @@ import java.util.logging.Logger;
  * settlements. They belong on the owner's relays and nowhere
  * else. The public price feed (§M10) is a different stream with
  * different content rules and a different key.
+ *
+ * THREADING (0.1.2): the transport BLOCKS (WebSocket round
+ * trips with timeouts), and append() is called from the server
+ * thread (commands, the sync tick) — so the whole resume +
+ * sign + publish body runs on the DISPATCH executor, never on
+ * the caller. The host passes its plugin-owned async executor;
+ * the chain is assigned inside the dispatched task, serialized
+ * on this instance, so submission order IS chain order even
+ * though the caller never waits. With an async executor,
+ * append() therefore returns null (the event exists once the
+ * task runs; the file log beside this one returns its own event
+ * synchronously, and no caller depends on this leg's return).
+ * The no-executor constructor runs the body on the caller —
+ * for tests and embeddings only; production wiring always
+ * passes the executor.
  */
 public final class NostrEventLog implements EventLogPort {
 
@@ -40,18 +57,25 @@ public final class NostrEventLog implements EventLogPort {
     private final String instanceId;
     private final Set<String> trustedPubkeys;
     private final Logger logger;
+    private final Executor dispatch;
     private long nextSeq = 1;
     private String lastId = MarketEvent.GENESIS;
     private boolean resumed;
 
     public NostrEventLog(NostrSigner signer, NostrTransport transport, String instanceId,
                          Set<String> trustedPubkeys, Logger logger) {
+        this(signer, transport, instanceId, trustedPubkeys, logger, Runnable::run);
+    }
+
+    public NostrEventLog(NostrSigner signer, NostrTransport transport, String instanceId,
+                         Set<String> trustedPubkeys, Logger logger, Executor dispatch) {
         this.signer = signer;
         this.pubkeyHex = signer.pubkeyHex();
         this.transport = transport;
         this.instanceId = instanceId;
         this.trustedPubkeys = trustedPubkeys == null ? Set.of() : Set.copyOf(trustedPubkeys);
         this.logger = logger;
+        this.dispatch = dispatch == null ? Runnable::run : dispatch;
     }
 
     public String pubkeyHex() { return pubkeyHex; }
@@ -68,8 +92,25 @@ public final class NostrEventLog implements EventLogPort {
         }
     }
 
+    /**
+     * Queue one receipt for publication. The caller NEVER touches
+     * the transport: resume, chain assignment, signing, and the
+     * blocking publish all happen inside the dispatched task.
+     */
     @Override
-    public synchronized MarketEvent append(String type, Map<String, String> data, long timestampMillis) {
+    public MarketEvent append(String type, Map<String, String> data, long timestampMillis) {
+        AtomicReference<MarketEvent> done = new AtomicReference<>();
+        try {
+            dispatch.execute(() -> done.set(appendNow(type, data, timestampMillis)));
+        } catch (RuntimeException rejected) {
+            // Executor gone (shutdown race): the act stands; this receipt is missing — the file log still has it.
+            logger.warning("ArgutusMarket nostr receipts: dispatch refused an event (" + type + ") — the act stands; its receipt is missing.");
+            return null;
+        }
+        return done.get();
+    }
+
+    private synchronized MarketEvent appendNow(String type, Map<String, String> data, long timestampMillis) {
         try {
             resumeIfNeeded();
             MarketEvent e = MarketEvent.create(nextSeq, instanceId, timestampMillis, type, data, lastId);

@@ -492,15 +492,45 @@ public final class MarketService {
 
     // ------------------------------------------------------------ mirroring passes
 
+    /**
+     * Why recent snapshot passes recorded nothing — the diagnostic
+     * state (0.1.2). The pass logs ONLY on entering a state (and on
+     * recovery to OK): the same condition persisting across a
+     * thousand ticks is one line, not a thousand. UNREACHABLE and
+     * EMPTY_TABLE are different facts and read differently: a
+     * server whose Divinity is up but carries a priceless price
+     * file (Divinity-on-Mohist behaviour — its materials.yml holds
+     * ALLOWED+QUANTITY and no PRICE) must never be reported as
+     * "unreachable".
+     */
+    private enum SnapshotDiag { NONE, OK, UNREACHABLE, EMPTY_TABLE }
+    private SnapshotDiag snapshotDiag = SnapshotDiag.NONE;
+
     /** The daily price snapshot (§50): day-guarded; a down day keeps the previous snapshot. Mirroring only. */
     public boolean snapshotPass(long day, long nowMillis) {
         if (state != State.MIRRORING) return false;
+        // The SHARED book is the truth (§M8): the sister instance may
+        // already hold today's snapshot even when this server's own
+        // Divinity has nothing to give — see it before judging.
+        store.reloadBookIfChanged();
         var latest = store.latest();
-        if (latest != null && latest.day() == day) return false;
+        if (latest != null && latest.day() == day) return false; // today's snapshot stands (ours or the sister's): mirroring is satisfied, silently
+        if (!economy.marketLive()) {
+            if (snapshotDiag != SnapshotDiag.UNREACHABLE) {
+                snapshotDiag = SnapshotDiag.UNREACHABLE;
+                logger.info("ArgutusMarket price book: DivinityEconomy unreachable this cycle — keeping the previous snapshot"
+                        + (latest == null ? " (none exists yet)" : " (day " + latest.day() + ")") + ".");
+            }
+            return false;
+        }
         var live = economy.liveEntries();
         if (live.isEmpty()) {
-            logger.info("ArgutusMarket price book: DivinityEconomy unreachable this cycle — keeping the previous snapshot"
-                    + (latest == null ? " (none exists yet)" : " (day " + latest.day() + ")") + ".");
+            if (snapshotDiag != SnapshotDiag.EMPTY_TABLE) {
+                snapshotDiag = SnapshotDiag.EMPTY_TABLE;
+                logger.info("ArgutusMarket price book: DivinityEconomy is up but its price file carries no priced entries on this server"
+                        + " — nothing to snapshot; the shared book stands"
+                        + (latest == null ? " (no snapshot exists yet)" : " (latest snapshot: day " + latest.day() + ")") + ".");
+            }
             return false;
         }
         Map<String, SharedMarketStore.PricePoint> pts = new LinkedHashMap<>();
@@ -512,6 +542,10 @@ public final class MarketService {
         store.recordSnapshot(day, pts, settings.snapshotRetentionDays());
         store.save();
         emit(MarketEvent.PRICE_SNAPSHOT, data("day", String.valueOf(day), "entries", EventData.encodePrices(encoded)), nowMillis);
+        if (snapshotDiag == SnapshotDiag.UNREACHABLE || snapshotDiag == SnapshotDiag.EMPTY_TABLE) {
+            logger.info("ArgutusMarket price book: DivinityEconomy prices are being recorded again — snapshots resumed.");
+        }
+        snapshotDiag = SnapshotDiag.OK;
         logger.info("ArgutusMarket price book: snapshotted " + pts.size() + " DivinityEconomy prices for day " + day + " (shadow reseeded).");
         return true;
     }
