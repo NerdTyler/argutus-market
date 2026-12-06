@@ -36,6 +36,14 @@ public interface EconomyPort {
     /** The whole live market table (item key → entry) — the price book's snapshot source; empty while down. */
     Map<String, LiveEntry> liveEntries();
 
+    /**
+     * The live ENCHANT table (enchant book key → entry) — the
+     * enchant market's basis source (§M15); empty while down or
+     * when the economy carries no enchant table. Keys are the
+     * market's own enchant keys ({@code enchant:<path>}).
+     */
+    Map<String, LiveEntry> liveEnchantEntries();
+
     /** The economy's buy price scale for player trades (1.0 when it carries none). */
     double buyScale();
 

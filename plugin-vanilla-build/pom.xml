@@ -5,7 +5,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.argutus</groupId>
     <artifactId>ArgutusMarket</artifactId>
-    <version>0.1.2</version>
+    <version>0.2.0</version>
     <packaging>jar</packaging>
     <name>ArgutusMarket</name>
     <description>The market layer standalone - price book + backup market based on DivinityEconomy (a faithful port of ArgutusNPCs SPEC 50/51/51.7)</description>

@@ -74,6 +74,8 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
      */
     private ExecutorService nostrExecutor;
     private ZoneId dayZone = ZoneId.systemDefault();
+    /** The last enchant table Divinity published (§M15): kept so an outage keeps its basis instead of falling back to scrap. */
+    private Map<String, EconomyPort.LiveEntry> lastEnchantTable = Map.of();
 
     @Override
     public void onEnable() {
@@ -157,10 +159,18 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         var parity = new com.argutus.market.command.DivinityParityCommands(this, service);
         for (String name : java.util.List.of("buy", "sell", "sellall", "handbuy", "handsell", "value", "information",
                 "handinformation", "handvalue", "balance", "listbalances", "listitems", "sendcash",
-                "xpbuy", "xpsell", "editbal", "setbal", "clearbal", "setvalue", "setstock")) {
+                "xpbuy", "xpsell", "ebuy", "esell", "esellall", "evalue", "einfo", "ehandvalue",
+                "editbal", "setbal", "clearbal", "setvalue", "setstock")) {
             var pc = getCommand(name);
             if (pc != null) { pc.setExecutor(parity); pc.setTabCompleter(parity); }
         }
+        // The GUI hub (§M13, 0.2.0): /backupmarket bare and /market
+        // gui open it; the chat prompt serves its custom amounts.
+        var chatPrompt = new com.argutus.market.gui.ChatPrompt(this);
+        var hub = new com.argutus.market.gui.MarketHub(this, service, chatPrompt);
+        cmd.setGuiOpener(hub::openBoard);
+        Bukkit.getPluginManager().registerEvents(hub, this);
+        Bukkit.getPluginManager().registerEvents(chatPrompt, this);
         Bukkit.getPluginManager().registerEvents(this, this);
 
         // The minute tick (SYNC — server thread): lifecycle
@@ -242,11 +252,16 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         return out;
     }
 
-    /** Inject the modded-item reference basis from config into the store (at load and on the tick, so config edits land without a restart — the NPCs discipline). The XP market's seed (§M12) joins the basis while it is enabled, unless the operator priced XP explicitly. */
+    /** Inject the modded-item reference basis from config into the store (at load and on the tick, so config edits land without a restart — the NPCs discipline). The XP market's seed (§M12) joins the basis while it is enabled, unless the operator priced XP explicitly. The enchant basis (§M15) folds in from Divinity's enchant table while it lives — the file-basis snapshot for the reference-class commodities — with the last-good table kept across an outage. */
     private void refreshReferenceBasis() {
         Map<String, Double> table = referenceTable();
         if (xpEnabled()) {
             table.putIfAbsent(MarketService.XP_KEY, getConfig().getDouble("xp-market.seed-price", 0.05));
+        }
+        if (economy != null) {
+            Map<String, EconomyPort.LiveEntry> liveEnchants = economy.liveEnchantEntries();
+            if (!liveEnchants.isEmpty()) lastEnchantTable = liveEnchants;
+            table = MarketService.withEnchantBasis(table, lastEnchantTable);
         }
         store.setReferenceBasis(table, getConfig().getDouble("price-book.default-reference-price", 1.0));
     }

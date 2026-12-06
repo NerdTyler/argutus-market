@@ -19,6 +19,8 @@ public final class NoOpEconomyPort implements EconomyPort {
 
     @Override public Map<String, LiveEntry> liveEntries() { return Map.of(); }
 
+    @Override public Map<String, LiveEntry> liveEnchantEntries() { return Map.of(); }
+
     @Override public double buyScale() { return 1.0; }
 
     @Override public double sellScale() { return 1.0; }

@@ -101,21 +101,28 @@ reinstate, force a weight, or lift a quarantine at any time.
 Players keep their muscle memory. Argutus registers the **DivinityEconomy
 command set** — `/buy`, `/sell`, `/sellall`, `/handbuy`, `/handsell`,
 `/value`, `/information`, `/handinformation`, `/handvalue`, `/balance`
-(bal/cash/money), `/baltop`, `/search`, `/sendcash`, and the XP market
-`/xpbuy` / `/xpsell` — plus the legacy backup-market surface
-`/backupmarket [balance|info|buy|sell]` and its alias `/market`. Admin:
-`/editbal`, `/setbal`, `/clearbal`, `/setvalue` (setprice), `/setstock`,
-`/market status`, `/market rebuild`, `/market federation …`.
+(bal/cash/money), `/baltop`, `/search`, `/sendcash`, the XP market
+`/xpbuy` / `/xpsell`, and the enchant market `/ebuy`, `/esell`,
+`/esellall`, `/evalue`, `/einfo`, `/ehandvalue` — plus the legacy
+backup-market surface `/backupmarket [balance|info|buy|sell]` and its
+alias `/market`. Admin: `/editbal`, `/setbal`, `/clearbal`, `/setvalue`
+(setprice), `/setstock`, `/market status`, `/market rebuild`,
+`/market federation …`.
+
+There is also a **GUI hub**: `/backupmarket` with no args (or `/market
+gui`) opens a chest market — paged item grid with buy/sell quotes, a
+balance header, sell-hand and sell-all tiles, and views for the XP and
+enchant markets — under the same two-step confirm law and the same
+trading gate as the text doors (gate off, it opens browse-only).
 
 Collision rule: while DivinityEconomy is installed, *its* registrations
 answer the bare names — it is the live economy. Argutus' identical commands
 are the understudies; they take over the bare names the moment Divinity is
 absent, and the takeover is invisible to players.
 
-Named plainly — Divinity-only surfaces with **no Argutus equivalent yet**:
-the enchant market (`/ebuy`, `/esell`, `/evalue`, `/einfo`, `/esellall`,
-`/ehandvalue`), economy mail (`/readmail`, `/clearmail`), and `/ehelp`. If
-Divinity dies forever, those specific surfaces die with it in this version.
+Named plainly — the one Divinity-only surface with **no Argutus
+equivalent**: economy mail (`/readmail`, `/clearmail`), and `/ehelp`. If
+Divinity dies forever, those specific surfaces die with it.
 
 ## Building
 

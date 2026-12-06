@@ -28,8 +28,10 @@ import java.util.UUID;
  * deltas: COMMAND PARITY is deliberate — the primary command is
  * /backupmarket with the same subcommand words players use in
  * the NPCs built-in today ([balance|info|buy|sell]), so the
- * eventual switchover changes nothing a player types; there is
- * no GUI in v0.1; and
+ * eventual switchover changes nothing a player types; since
+ * 0.2.0 a GUI hub hangs off this command as well (/backupmarket
+ * with no args, and the gui subcommand on either label, open
+ * gui/MarketHub — wired via setGuiOpener); and
  * trades run under a TWO-STEP CONFIRM (first run judges and
  * quotes; the identical second run executes, re-judging at the
  * live book — the house §38/§76 discipline). Everything else is
@@ -52,12 +54,16 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
     private final MarketService service;
     private final RebuildManager rebuilds;
     private final Map<UUID, Pending> pending = new HashMap<>();
+    private java.util.function.Consumer<Player> guiOpener;
 
     public MarketCommands(ArgutusMarket plugin, MarketService service, RebuildManager rebuilds) {
         this.plugin = plugin;
         this.service = service;
         this.rebuilds = rebuilds;
     }
+
+    /** Wire the GUI hub (0.2.0): /backupmarket bare and the gui subcommand open it. Unset (tests) keeps the text-only behaviour. */
+    public void setGuiOpener(java.util.function.Consumer<Player> opener) { this.guiOpener = opener; }
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
@@ -70,6 +76,14 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
         if (sub.equals("status")) { status(p); return true; }
         if (sub.equals("federation")) { federationAdmin(p, args, label); return true; }
         if (sub.equals("rebuild")) { rebuild(p, args, label); return true; }
+        // The GUI hub (0.2.0): /backupmarket with no args, and the
+        // gui subcommand on either label. The hub applies the door
+        // gate itself on open; every text subcommand is unchanged.
+        if (guiOpener != null
+                && ((args.length == 0 && command.getName().equalsIgnoreCase("backupmarket")) || sub.equals("gui"))) {
+            guiOpener.accept(p);
+            return true;
+        }
         String gate = service.gateError(plugin.dayIndex());
         if (gate != null) { p.sendMessage(gate); return true; }
         switch (sub) {
@@ -77,7 +91,7 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
             case "price", "info" -> price(p, args, label);
             case "buy" -> buy(p, args, label);
             case "sell" -> sell(p, args, label);
-            default -> p.sendMessage("§eUsage: /" + label + " [balance|info|buy|sell] — info <item> | buy <item> <qty> | sell <item> <qty> | sell hand");
+            default -> p.sendMessage("§eUsage: /" + label + " [balance|info|buy|sell|gui] — info <item> | buy <item> <qty> | sell <item> <qty> | sell hand | gui");
         }
         return true;
     }
@@ -293,8 +307,8 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
         return false;
     }
 
-    /** Take exactly qty of mat out of an inventory; false (nothing taken) when it doesn't hold that many. */
-    static boolean consume(Inventory inv, Material mat, int qty) {
+    /** Take exactly qty of mat out of an inventory; false (nothing taken) when it doesn't hold that many. Public: the GUI hub runs the same consume-then-pay order. */
+    public static boolean consume(Inventory inv, Material mat, int qty) {
         int held = 0;
         for (ItemStack it : inv.getContents()) if (it != null && it.getType() == mat) held += it.getAmount();
         if (held < qty) return false;
@@ -322,7 +336,7 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         List<String> out = new ArrayList<>();
         if (args.length == 1) {
-            for (String s : List.of("balance", "status", "price", "buy", "sell", "handback", "rebuild"))
+            for (String s : List.of("balance", "status", "price", "buy", "sell", "gui", "handback", "rebuild"))
                 if (s.startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(s);
         } else if (args.length == 2 && args[0].equalsIgnoreCase("rebuild")) {
             if ("promote".startsWith(args[1].toLowerCase(Locale.ROOT))) out.add("promote");
@@ -333,6 +347,7 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
             String pre = args[1].toUpperCase(Locale.ROOT);
             for (String key : service.store().tradeableKeys()) {
                 if (MarketService.isXpKey(key)) continue; // internal — never an item surface (§M12)
+                if (MarketService.isEnchantKey(key)) continue; // enchants have their own desk (§M15)
                 if (mirroring && !ItemKeys.isModdedKey(key)) continue;
                 if (key.toUpperCase(Locale.ROOT).startsWith(pre)) out.add(key);
             }
