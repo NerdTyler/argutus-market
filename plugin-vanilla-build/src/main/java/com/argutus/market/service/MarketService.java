@@ -1,0 +1,735 @@
+package com.argutus.market.service;
+
+import com.argutus.market.economy.EconomyPort;
+import com.argutus.market.event.EventData;
+import com.argutus.market.event.EventLogPort;
+import com.argutus.market.event.MarketEvent;
+import com.argutus.market.event.NoOpEventLog;
+import com.argutus.market.logic.BackupMarketMath;
+import com.argutus.market.logic.ItemKeys;
+import com.argutus.market.logic.PriceMath;
+import com.argutus.market.store.SharedMarketStore;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.UUID;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.logging.Logger;
+
+/**
+ * The market's internal service layer (SPEC §M4–§M7): every
+ * /market subcommand is a thin skin over this class, and all
+ * money movement in the plugin flows through it. Bukkit-free —
+ * the host supplies the day index, the clock, player names and
+ * the gathered balance sweeps; item delivery stays with the
+ * command layer, exactly as the NPCs original split it.
+ *
+ * THE LIFECYCLE (§M7). The market is based on DivinityEconomy
+ * and mirrors it while it lives; it must also be able to outlive
+ * it forever (Tyler's survival requirement, 2026-12-06):
+ *
+ *   MIRRORING — Divinity live. Prices are Divinity's (live →
+ *     the book's snapshot cache), money is Divinity money, the
+ *     shadow books (prices + balances) keep refreshing.
+ *   OUTAGE — Divinity down. The §51 ledger market runs against
+ *     the price book, indefinitely. No expiry.
+ *   PROMOTED — forever mode. Divinity absent at startup, or
+ *     absent continuously past the promotion threshold: the
+ *     shadow books become the live books — prices serve from
+ *     the price book and this plugin IS the Vault economy,
+ *     seeded from the balance book + ledger deltas. STICKY:
+ *     Divinity returning changes nothing; only an admin
+ *     handback (§M7) leaves this state.
+ *   CLOSED — Divinity absent and no Divinity-derived books
+ *     exist (a fresh server it never ran on). The market cannot
+ *     invent prices or balances, so it does not open.
+ *
+ * If Divinity returns during OUTAGE (before promotion), the
+ * ledger settles into real balances exactly once per player —
+ * globally, across both server instances, because the settled
+ * flags live in the shared per-player shards (§M8).
+ */
+public final class MarketService {
+
+    public enum State { MIRRORING, OUTAGE, PROMOTED, CLOSED }
+
+    /**
+     * Host-tunable numbers (config-backed; the defaults are the
+     * §50/§51/§M7 values, not inventions).
+     */
+    public record Settings(double dailySellCap, int maxQty, int snapshotRetentionDays,
+                           long promotionThresholdMillis, long balanceSnapshotIntervalMillis) {
+        public static Settings defaults() {
+            return new Settings(400, 640, 7, 24L * 3_600_000L, 5L * 60_000L);
+        }
+    }
+
+    /** The host's hands for the two transitions that touch the server: registering/unregistering this plugin as the Vault economy. */
+    public interface LifecycleHook {
+        void onPromoted();
+        void onHandback();
+    }
+
+    /** A judged trade: the numbers a confirm prompt shows and an execution re-derives. */
+    public record Judgement(boolean ok, String refusal, int qty, double unitPrice, double total, boolean realMoney) {
+        static Judgement refuse(String why) { return new Judgement(false, why, 0, 0, 0, false); }
+    }
+
+    /** An executed trade's outcome; the command layer renders it and moves the physical items. */
+    public record TradeOutcome(boolean ok, String refusal, int qty, double unitPrice, double total, double balanceAfter, boolean realMoney) {
+        static TradeOutcome refuse(String why) { return new TradeOutcome(false, why, 0, 0, 0, 0, false); }
+    }
+
+    public record HandbackResult(boolean ok, String message, int playersTransferred) {}
+
+    private final SharedMarketStore store;
+    private final EconomyPort economy;
+    private final Settings settings;
+    private final Logger logger;
+    private final LifecycleHook hook;
+    private final EventLogPort events;
+    private State state = State.CLOSED;
+    private long lastSweepMillis = 0;
+
+    public MarketService(SharedMarketStore store, EconomyPort economy, Settings settings, Logger logger, LifecycleHook hook) {
+        this(store, economy, settings, logger, hook, new NoOpEventLog());
+    }
+
+    public MarketService(SharedMarketStore store, EconomyPort economy, Settings settings, Logger logger,
+                         LifecycleHook hook, EventLogPort events) {
+        this.store = store;
+        this.economy = economy;
+        this.settings = settings;
+        this.logger = logger;
+        this.hook = hook;
+        this.events = events;
+    }
+
+    public EventLogPort events() { return events; }
+
+    /**
+     * Remember a committed act (§M9). Emission happens AFTER the
+     * store commit and can never fail it — the log authorizes
+     * nothing and the store's word stands on its own.
+     */
+    /** Federation happenings (§M11) are committed acts too: the host writes them into the same event log. */
+    public void noteExternalEvent(String type, Map<String, String> data) {
+        emit(type, data, System.currentTimeMillis());
+    }
+
+    private void emit(String type, Map<String, String> data, long nowMillis) {
+        try { events.append(type, data, nowMillis); }
+        catch (RuntimeException ignored) {}
+    }
+
+    private static Map<String, String> data(String... kv) {
+        Map<String, String> m = new LinkedHashMap<>();
+        for (int i = 0; i + 1 < kv.length; i += 2) m.put(kv[i], kv[i + 1]);
+        return m;
+    }
+
+    public State state() { return state; }
+
+    public boolean economyLive() { return economy.marketLive(); }
+
+    public SharedMarketStore store() { return store; }
+
+    public EconomyPort economy() { return economy; }
+
+    // ------------------------------------------------------------ lifecycle (§M7)
+
+    /** Decide the opening state once, at enable. */
+    public void onStartup(long nowMillis) {
+        store.reloadBookIfChanged();
+        if (store.promoted()) {
+            // Sticky across restarts: a promoted market re-promotes on
+            // enable even if Divinity is standing right there.
+            state = State.PROMOTED;
+            hook.onPromoted();
+            logger.warning("ArgutusMarket: FOREVER MODE resumed — this plugin is the economy (promoted "
+                    + new java.util.Date(store.promotedStamp()) + "). DivinityEconomy's return changes nothing; only /market handback hands back.");
+            return;
+        }
+        if (economy.marketLive()) {
+            state = State.MIRRORING;
+            return;
+        }
+        if (store.hasMoneyBooks()) {
+            promote(nowMillis, "DivinityEconomy is absent at startup and Divinity-derived books exist");
+            return;
+        }
+        state = State.CLOSED;
+        logger.info("ArgutusMarket: no DivinityEconomy and no price/balance books yet — the market stays closed until DivinityEconomy has run (its prices and balances are the only basis this market has).");
+    }
+
+    /** The per-tick transition pass. Cross-instance first: the shared book's promoted flag binds both doors. */
+    public void evaluate(long nowMillis) {
+        store.reloadBookIfChanged();
+        if (store.promoted() && state != State.PROMOTED) {
+            state = State.PROMOTED;
+            hook.onPromoted();
+            logger.warning("ArgutusMarket: FOREVER MODE — the shared book was promoted (by this or the sister instance); this plugin is the economy now.");
+            return;
+        }
+        if (!store.promoted() && state == State.PROMOTED) {
+            // A handback landed on the sister instance: follow it.
+            hook.onHandback();
+            state = economy.marketLive() ? State.MIRRORING : State.OUTAGE;
+            if (state == State.OUTAGE && store.outageSinceMillis() == 0) store.setOutageSinceMillis(nowMillis);
+            store.save();
+            return;
+        }
+        switch (state) {
+            case MIRRORING -> {
+                if (!economy.marketLive()) {
+                    state = State.OUTAGE;
+                    if (store.outageSinceMillis() == 0) {
+                        store.setOutageSinceMillis(nowMillis);
+                        store.save();
+                    }
+                    logger.warning("ArgutusMarket: DivinityEconomy is down — OUTAGE mode: the backup market runs on the price book + ledger until Divinity returns or the promotion threshold passes.");
+                }
+            }
+            case OUTAGE -> {
+                if (economy.marketLive()) {
+                    state = State.MIRRORING;
+                    store.setOutageSinceMillis(0);
+                    store.save();
+                    logger.info("ArgutusMarket: DivinityEconomy is back — MIRRORING; the outage ledger settles exactly once.");
+                } else if (store.outageSinceMillis() > 0
+                        && nowMillis - store.outageSinceMillis() >= settings.promotionThresholdMillis()) {
+                    promote(nowMillis, "DivinityEconomy has been absent past the promotion threshold");
+                }
+            }
+            case CLOSED -> {
+                if (economy.marketLive()) state = State.MIRRORING;
+            }
+            case PROMOTED -> { /* sticky: nothing automatic leaves forever mode */ }
+        }
+    }
+
+    private void promote(long nowMillis, String why) {
+        store.seedPromotion();
+        store.setPromotedFlag(true, nowMillis);
+        store.setOutageSinceMillis(0);
+        store.save();
+        state = State.PROMOTED;
+        hook.onPromoted();
+        emit(MarketEvent.PROMOTION, data("live-accounts", String.valueOf(store.liveBalances().size())), nowMillis);
+        logger.warning("ArgutusMarket: FOREVER MODE — PROMOTED. " + why + ". Prices serve from the price book; player balances are the balance book + outage ledger, now live. This is sticky: only an admin /market handback returns the economy to DivinityEconomy.");
+    }
+
+    /**
+     * HANDBACK (§M7): the one road out of forever mode, and it is
+     * manual on purpose. Divinity must be live. This plugin first
+     * unregisters as the Vault economy (so Vault resolves to
+     * Divinity again), then transfers, per player, the difference
+     * between their live balance and the balance book's last
+     * Divinity-known value; each landed transfer folds into the
+     * book at once, so an aborted handback retries only the
+     * remainder. Any failure re-registers this plugin and stays
+     * PROMOTED — no split-brain money, ever.
+     */
+    public HandbackResult handback(long nowMillis) {
+        if (state != State.PROMOTED) return new HandbackResult(false, "The market is not in forever mode — nothing to hand back.", 0);
+        if (!economy.marketLive()) return new HandbackResult(false, "DivinityEconomy is not live — there is nothing to hand the economy back to. Handback refused; forever mode continues.", 0);
+        hook.onHandback(); // Vault resolves to Divinity from here
+        java.util.List<UUID> transferred = new java.util.ArrayList<>();
+        Map<UUID, Double> resulting = new LinkedHashMap<>();
+        for (UUID id : store.allPlayerIds()) {
+            if (!store.hasLiveAccount(id)) continue;
+            double live = store.liveBalance(id);
+            double diff = live - store.knownBalance(id);
+            boolean landed = Math.abs(diff) < 1e-9
+                    || (diff > 0 ? economy.deposit(id, diff) : economy.withdraw(id, -diff));
+            if (!landed) {
+                for (UUID done : transferred) store.restoreLiveShard(done);
+                hook.onPromoted(); // resume forever mode; the promoted book is whole again
+                return new HandbackResult(false, "Handback aborted: a balance transfer into DivinityEconomy failed; forever mode resumes with every balance intact. Fix the economy and run handback again — only the untransferred remainder will move.", transferred.size());
+            }
+            store.applyHandbackShard(id, nowMillis);
+            transferred.add(id);
+            resulting.put(id, live);
+        }
+        store.setPromotedFlag(false, 0);
+        store.save();
+        state = State.MIRRORING;
+        emit(MarketEvent.HANDBACK, data("balances", EventData.encodeBalances(resulting)), nowMillis);
+        logger.warning("ArgutusMarket: HANDBACK complete — " + transferred.size() + " player balances transferred into DivinityEconomy; MIRRORING resumed.");
+        return new HandbackResult(true, "Handback complete: " + transferred.size() + " player balances now stand in DivinityEconomy, and the market mirrors it again.", transferred.size());
+    }
+
+    // ------------------------------------------------------------ doors and quotes
+
+    /**
+     * The door check (NPCs §51 gateError, re-stated for the
+     * lifecycle): the refusal text, or null when the door is open.
+     * Opening during an OUTAGE starts the outage bookkeeping.
+     */
+    public String gateError(long day) {
+        store.reloadBookIfChanged();
+        switch (state) {
+            case MIRRORING, PROMOTED -> { return null; }
+            case OUTAGE -> {
+                if (store.latest() == null && !store.hasReferenceBasis())
+                    return "§cNo price backup exists yet — the backup market has no snapshot to trade against.";
+                store.beginOutageIfNeeded(day);
+                store.save();
+                return null;
+            }
+            default -> {
+                return "§cThe market is closed — it is based on DivinityEconomy, and no Divinity prices or balances exist on this server yet.";
+            }
+        }
+    }
+
+    /** The per-item refusal when this item class may not trade right now, or null when it may. */
+    public String itemGateError(String key) {
+        boolean modded = ItemKeys.isModdedKey(key);
+        if (BackupMarketMath.accessOpen(state == State.MIRRORING, modded)) return null;
+        return "§eDivinityEconomy is live — §f" + key + "§e trades at §f/backupmarket§e (Divinity's own). This market takes modded items (which Divinity never prices) at any time.";
+    }
+
+    public boolean tradeableNow(String key) {
+        return BackupMarketMath.accessOpen(state == State.MIRRORING, ItemKeys.isModdedKey(key));
+    }
+
+    /** Money moves in real balances in every state but OUTAGE (in PROMOTED the real balances are this plugin's own Vault book). */
+    public boolean realMoneyLeg() {
+        return state != State.OUTAGE;
+    }
+
+    /** The §50 resolution for one item: live Divinity price (while mirroring) → snapshot shadow → reference quote → null (the caller's flat basis is the last resort). */
+    public Double quote(String key) {
+        Double live = state == State.MIRRORING ? economy.livePrice(key) : null;
+        return PriceMath.selectReference(live, store.mimicPrice(key), store.referencePrice(key));
+    }
+
+    /** The book quote player trades execute at (NPCs §51: trades price off the shadow book, scales applied). In follow mode (§M11) the quote is the mimic curve on the federation's combined demand pool, bounded. */
+    public Double bookQuote(String key) {
+        Double local = store.mimicPrice(key);
+        if (local == null || trendSource == null) return local;
+        double remoteNet = trendSource.netRemoteVolume(key);
+        if (remoteNet == 0) return local;
+        double combinedQty = com.argutus.market.logic.TrendMath.combinedQty(store.shadowQty(key), remoteNet);
+        Double combined = store.mimicPriceWithQty(key, combinedQty);
+        if (combined == null) return local;
+        return com.argutus.market.logic.TrendMath.boundedPrice(local, combined, trendInfluenceCap);
+    }
+
+    /** Federation trend input (§M11): set by the host when federation is configured; null = no federation pricing. */
+    public interface TrendSource {
+        double netRemoteVolume(String itemKey);
+        void recordTrade(String itemKey, int qty, boolean buy);
+    }
+
+    private TrendSource trendSource;
+    private double trendInfluenceCap = 0.05;
+
+    public void setTrendSource(TrendSource source, double influenceCapFraction) {
+        this.trendSource = source;
+        this.trendInfluenceCap = Math.max(0, influenceCapFraction);
+    }
+
+    private void recordTrend(String key, int qty, boolean buy) {
+        if (trendSource != null) trendSource.recordTrade(key, qty, buy);
+    }
+
+    public Double buyUnit(String key) {
+        Double q = bookQuote(key);
+        return q == null ? null : BackupMarketMath.playerBuyUnit(q, economy.buyScale());
+    }
+
+    public Double sellUnit(String key) {
+        Double q = bookQuote(key);
+        return q == null ? null : BackupMarketMath.playerSellUnit(q, economy.sellScale());
+    }
+
+    /** The balance the /market balance door reports, per state. */
+    public double displayedBalance(UUID player) {
+        return switch (state) {
+            case OUTAGE -> store.ledgerBalance(player);
+            case PROMOTED -> store.liveBalance(player);
+            default -> economy.balance(player);
+        };
+    }
+
+    public double ledgerBalance(UUID player) {
+        return store.ledgerBalance(player);
+    }
+
+    // ------------------------------------------------------------ trades (money cores; the command layer moves items)
+
+    public Judgement judgeBuy(UUID player, String key, int wantQty) {
+        Double quote = bookQuote(key);
+        if (quote == null) return Judgement.refuse(key + " is not traded here (no snapshot entry, no reference basis).");
+        int qty = BackupMarketMath.buyQtyBounded(Math.min(wantQty, settings.maxQty()), store.shadowQty(key));
+        if (qty <= 0) return Judgement.refuse("The book holds no " + key + " stock right now.");
+        double unit = BackupMarketMath.playerBuyUnit(quote, economy.buyScale());
+        double total = qty * unit;
+        boolean real = realMoneyLeg();
+        double balance = real ? economy.balance(player) : store.ledgerBalance(player);
+        if (real ? balance + 1e-9 < total : !BackupMarketMath.canDebit(balance, total)) {
+            return Judgement.refuse("Not enough " + (real ? "money" : "backup credit") + ": " + qty + "× " + key + " costs "
+                    + fmt(total) + ", balance is " + fmt(balance) + " (short " + fmt(BackupMarketMath.shortfall(balance, total)) + ")."
+                    + (real ? "" : " Sell into the backup to earn credit."));
+        }
+        return new Judgement(true, null, qty, unit, total, real);
+    }
+
+    /**
+     * Execute a judged buy's money + book side. Item delivery is
+     * the caller's next step and cannot fail the trade (overflow
+     * drops at the player's feet, as in the NPCs original).
+     */
+    public TradeOutcome executeBuy(UUID player, String playerName, String key, int wantQty, long day, long nowMillis) {
+        Judgement j = judgeBuy(player, key, wantQty);
+        if (!j.ok()) return TradeOutcome.refuse(j.refusal());
+        if (j.realMoney()) {
+            if (!economy.withdraw(player, j.total())) {
+                return TradeOutcome.refuse("The withdrawal failed — no money moved, no trade made.");
+            }
+        } else if (!store.ledgerDebit(player, j.total())) {
+            return TradeOutcome.refuse("Not enough backup credit (short "
+                    + fmt(BackupMarketMath.shortfall(store.ledgerBalance(player), j.total())) + "). Sell into the backup to earn credit.");
+        }
+        store.shadowImport(key, j.qty());
+        recordTrend(key, j.qty(), true);
+        double balanceAfter = j.realMoney() ? economy.balance(player) : store.ledgerBalance(player);
+        if (j.realMoney()) store.refreshKnownBalance(player, balanceAfter, nowMillis);
+        store.logTrade(new SharedMarketStore.TradeLogEntry(day, playerName, player.toString(), key, j.qty(), j.unitPrice(), -j.total(), balanceAfter));
+        store.save();
+        emit(MarketEvent.TRADE_BUY, data(
+                "player", player.toString(), "name", playerName, "item", key,
+                "qty", String.valueOf(j.qty()), "unit", EventData.num(j.unitPrice()), "total", EventData.num(j.total()),
+                "real", j.realMoney() ? "1" : "0", "day", String.valueOf(day),
+                "shadow-after", EventData.num(store.shadowQty(key)),
+                "balance-after", EventData.num(balanceAfter)), nowMillis);
+        return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney());
+    }
+
+    public Judgement judgeSell(UUID player, String key, int wantQty, int heldQty, long day) {
+        Double quote = bookQuote(key);
+        if (quote == null) return Judgement.refuse(key + " is not traded here (no snapshot entry, no reference basis).");
+        int qty = Math.min(Math.min(wantQty, heldQty), settings.maxQty());
+        if (qty <= 0) return Judgement.refuse("You hold no " + key + ".");
+        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
+        double headroom = BackupMarketMath.sellCreditHeadroom(store.soldToday(player, day), settings.dailySellCap());
+        qty = BackupMarketMath.sellQtyUnderCap(qty, unit, headroom);
+        if (qty <= 0) return Judgement.refuse("Daily sell cap reached (" + fmt(settings.dailySellCap()) + " credit/day). Try again tomorrow.");
+        return new Judgement(true, null, qty, unit, qty * unit, realMoneyLeg());
+    }
+
+    /**
+     * Execute a sell's money + book side for exactly {@code qty}
+     * units — the caller consumes the items first and hands them
+     * straight back when this returns a refusal (the NPCs order).
+     */
+    public TradeOutcome executeSellMoney(UUID player, String playerName, String key, int qty, long day, long nowMillis) {
+        Double quote = bookQuote(key);
+        if (quote == null) return TradeOutcome.refuse(key + " is not traded here.");
+        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
+        double credit = qty * unit;
+        boolean real = realMoneyLeg();
+        if (real) {
+            if (!economy.deposit(player, credit)) {
+                return TradeOutcome.refuse("The payment failed — sale cancelled, items returned.");
+            }
+        } else {
+            store.ledgerCredit(player, credit);
+        }
+        store.addSoldToday(player, day, credit);
+        store.shadowExport(key, qty);
+        recordTrend(key, qty, false);
+        double balanceAfter = real ? economy.balance(player) : store.ledgerBalance(player);
+        if (real) store.refreshKnownBalance(player, balanceAfter, nowMillis);
+        store.logTrade(new SharedMarketStore.TradeLogEntry(day, playerName, player.toString(), key, qty, unit, credit, balanceAfter));
+        store.save();
+        emit(MarketEvent.TRADE_SELL, data(
+                "player", player.toString(), "name", playerName, "item", key,
+                "qty", String.valueOf(qty), "unit", EventData.num(unit), "total", EventData.num(credit),
+                "real", real ? "1" : "0", "day", String.valueOf(day),
+                "shadow-after", EventData.num(store.shadowQty(key)),
+                "balance-after", EventData.num(balanceAfter),
+                "sold-day", String.valueOf(day), "sold-today-after", EventData.num(store.soldToday(player, day))), nowMillis);
+        return new TradeOutcome(true, null, qty, unit, credit, balanceAfter, real);
+    }
+
+    // ------------------------------------------------------------ mirroring passes
+
+    /** The daily price snapshot (§50): day-guarded; a down day keeps the previous snapshot. Mirroring only. */
+    public boolean snapshotPass(long day, long nowMillis) {
+        if (state != State.MIRRORING) return false;
+        var latest = store.latest();
+        if (latest != null && latest.day() == day) return false;
+        var live = economy.liveEntries();
+        if (live.isEmpty()) {
+            logger.info("ArgutusMarket price book: DivinityEconomy unreachable this cycle — keeping the previous snapshot"
+                    + (latest == null ? " (none exists yet)" : " (day " + latest.day() + ")") + ".");
+            return false;
+        }
+        Map<String, SharedMarketStore.PricePoint> pts = new LinkedHashMap<>();
+        Map<String, double[]> encoded = new LinkedHashMap<>();
+        live.forEach((k, v) -> {
+            pts.put(k, new SharedMarketStore.PricePoint(v.price(), v.quantity(), v.elasticity()));
+            encoded.put(k, new double[]{v.price(), v.quantity(), v.elasticity()});
+        });
+        store.recordSnapshot(day, pts, settings.snapshotRetentionDays());
+        store.save();
+        emit(MarketEvent.PRICE_SNAPSHOT, data("day", String.valueOf(day), "entries", EventData.encodePrices(encoded)), nowMillis);
+        logger.info("ArgutusMarket price book: snapshotted " + pts.size() + " DivinityEconomy prices for day " + day + " (shadow reseeded).");
+        return true;
+    }
+
+    /** The balance sweep (§M7), on its interval: fold the host-gathered real balances into the shards. Mirroring only. */
+    public void balanceSweepTick(Supplier<Map<UUID, Double>> gather, long nowMillis) {
+        if (state != State.MIRRORING) return;
+        if (nowMillis - lastSweepMillis < settings.balanceSnapshotIntervalMillis()) return;
+        lastSweepMillis = nowMillis;
+        Map<UUID, Double> swept = gather.get();
+        store.snapshotBalances(swept, nowMillis);
+        emit(MarketEvent.BALANCE_SNAPSHOT, data("stamp", String.valueOf(nowMillis), "balances", EventData.encodeBalances(swept)), nowMillis);
+    }
+
+    /** A forced balance sweep (shutdown): the last snapshot lands on plugin disable too. */
+    public void balanceSweepNow(Supplier<Map<UUID, Double>> gather, long nowMillis) {
+        if (state != State.MIRRORING) return;
+        lastSweepMillis = nowMillis;
+        Map<UUID, Double> swept = gather.get();
+        store.snapshotBalances(swept, nowMillis);
+        emit(MarketEvent.BALANCE_SNAPSHOT, data("stamp", String.valueOf(nowMillis), "balances", EventData.encodeBalances(swept)), nowMillis);
+    }
+
+    // ------------------------------------------------------------ settlement (§51, global settle-once)
+
+    /**
+     * Settle the outage ledger into real balances — only while
+     * MIRRORING (Divinity back, pre-promotion). Each player's
+     * shard is re-read from disk immediately before paying: the
+     * settled flag a sister instance just wrote is seen, and no
+     * balance is ever paid twice, on either server. A failed
+     * deposit stays unsettled and retries on the next sweep.
+     */
+    public int settleSweep(long day, long nowMillis, Function<UUID, String> names) {
+        if (state != State.MIRRORING || !store.outageActive()) return 0;
+        int settled = 0;
+        for (UUID id : store.unsettledBalances().keySet()) {
+            store.refreshShard(id);
+            if (store.isSettled(id)) continue;
+            double due = BackupMarketMath.settlementDue(store.ledgerBalance(id), store.isSettled(id));
+            if (due <= 0) continue;
+            if (!economy.deposit(id, due)) continue;
+            store.markSettled(id, due, nowMillis);
+            String name = names == null ? null : names.apply(id);
+            logger.info("ArgutusMarket backup settlement: " + (name == null ? id : name)
+                    + " +" + fmt(due) + " deposited to their real balance (outage period " + store.outagePeriod() + ").");
+            store.logTrade(new SharedMarketStore.TradeLogEntry(day, name == null ? "?" : name,
+                    id.toString(), "SETTLEMENT", 0, 0, -due, 0));
+            emit(MarketEvent.SETTLE, data(
+                    "player", id.toString(), "name", name == null ? "?" : name, "day", String.valueOf(day),
+                    "amount", EventData.num(due),
+                    "period", String.valueOf(store.outagePeriod()),
+                    "balance-after", EventData.num(store.knownBalance(id))), nowMillis);
+            settled++;
+        }
+        if (settled > 0) {
+            store.endOutageIfSettled();
+            store.save();
+        }
+        return settled;
+    }
+
+    static String fmt(double v) { return String.valueOf(Math.round(v * 100.0) / 100.0); }
+
+    // ------------------------------------------------------------ payments + admin (Divinity parity, §M5)
+
+    public record TransferResult(boolean ok, String refusal, double fromAfter, double toAfter) {}
+
+    /**
+     * /sendcash: a payment between players through the economy
+     * port. In real-money states the port moves it (in PROMOTED
+     * the port's Vault calls resolve to this plugin's own book);
+     * in OUTAGE the ledger carries it — debit never-negative,
+     * credit on the other side. A failed second leg refunds the
+     * first: a payment lands whole or not at all.
+     */
+    public TransferResult transfer(UUID from, String fromName, UUID to, String toName, double amount, long day, long nowMillis) {
+        if (amount <= 0) return new TransferResult(false, "Amount must be positive.", 0, 0);
+        if (from.equals(to)) return new TransferResult(false, "You cannot pay yourself.", 0, 0);
+        boolean real = realMoneyLeg();
+        if (real) {
+            if (economy.balance(from) + 1e-9 < amount) {
+                return new TransferResult(false, "Not enough money: balance is " + fmt(economy.balance(from)) + ".", 0, 0);
+            }
+            if (!economy.withdraw(from, amount)) return new TransferResult(false, "The withdrawal failed — no money moved.", 0, 0);
+            if (!economy.deposit(to, amount)) {
+                economy.deposit(from, amount); // compensate: the payment lands whole or not at all
+                return new TransferResult(false, "The payment could not be delivered — your money was returned.", 0, 0);
+            }
+            double fromAfter = economy.balance(from), toAfter = economy.balance(to);
+            store.refreshKnownBalance(from, fromAfter, nowMillis);
+            store.refreshKnownBalance(to, toAfter, nowMillis);
+            emit(MarketEvent.TRANSFER, data(
+                    "player", from.toString(), "name", fromName, "to", to.toString(), "to-name", toName,
+                    "amount", EventData.num(amount), "real", "1", "day", String.valueOf(day),
+                    "from-balance-after", EventData.num(fromAfter), "to-balance-after", EventData.num(toAfter)), nowMillis);
+            return new TransferResult(true, null, fromAfter, toAfter);
+        }
+        if (!store.ledgerDebit(from, amount)) {
+            return new TransferResult(false, "Not enough backup credit: balance is " + fmt(store.ledgerBalance(from)) + ".", 0, 0);
+        }
+        store.ledgerCredit(to, amount);
+        double fromAfter = store.ledgerBalance(from), toAfter = store.ledgerBalance(to);
+        emit(MarketEvent.TRANSFER, data(
+                "player", from.toString(), "name", fromName, "to", to.toString(), "to-name", toName,
+                "amount", EventData.num(amount), "real", "0", "day", String.valueOf(day),
+                "from-balance-after", EventData.num(fromAfter), "to-balance-after", EventData.num(toAfter)), nowMillis);
+        return new TransferResult(true, null, fromAfter, toAfter);
+    }
+
+    /** Which book an admin balance act writes in this state: "live" (PROMOTED), "ledger" (OUTAGE), or null (MIRRORING — Divinity owns balances; refused). */
+    public String adminBalanceMode() {
+        return switch (state) {
+            case PROMOTED -> "live";
+            case OUTAGE -> "ledger";
+            default -> null;
+        };
+    }
+
+    /** The balance an admin act reads/writes for one player in the active book. */
+    public double adminBalance(UUID player) {
+        return switch (adminBalanceMode()) {
+            case "live" -> store.liveBalance(player);
+            case "ledger" -> store.ledgerBalance(player);
+            default -> economy.balance(player);
+        };
+    }
+
+    /** /setbal, /editbal, /clearbal share this core: set the active book's balance to an absolute value, as a committed (event-logged) act. */
+    public boolean adminSetBalance(UUID player, double newBalance, long nowMillis) {
+        String mode = adminBalanceMode();
+        if (mode == null || newBalance < 0) return false;
+        switch (mode) {
+            case "live" -> store.setLiveBalance(player, newBalance);
+            case "ledger" -> store.applyLedger(player, newBalance);
+            default -> { return false; }
+        }
+        emit(MarketEvent.ADMIN_BALANCE, data(
+                "player", player.toString(), "mode", mode,
+                "balance-after", EventData.num(newBalance)), nowMillis);
+        return true;
+    }
+
+    /** /setvalue: re-anchor one item's book price (the override stands until cleared with a non-positive price). */
+    public void adminSetValue(String key, double price, long nowMillis) {
+        store.setPriceOverride(key, price);
+        store.save();
+        emit(MarketEvent.PRICE_OVERRIDE, data("item", key, "price", EventData.num(price)), nowMillis);
+    }
+
+    /** /setstock: set one item's book stock exactly. */
+    public void adminSetStock(String key, double qty, long nowMillis) {
+        store.setShadowQty(key, qty);
+        store.save();
+        emit(MarketEvent.STOCK_SET, data("item", key, "qty", EventData.num(store.shadowQty(key))), nowMillis);
+    }
+
+    // ------------------------------------------------------------ the XP market (§M12)
+
+    /** The reserved synthetic key experience trades under — internal, never an item, never in item surfaces. */
+    public static final String XP_KEY = "argutusmarket:xp";
+
+    public static boolean isXpKey(String key) { return XP_KEY.equals(key); }
+
+    public Double xpQuote() { return bookQuote(XP_KEY); }
+
+    /**
+     * Judge an XP buy (points against money). Refusals are total
+     * — no partial fills (§M12): the full amount or nothing.
+     */
+    public Judgement judgeXpBuy(UUID player, int points) {
+        Double quote = xpQuote();
+        if (quote == null) return Judgement.refuse("Experience is not priced in the book right now.");
+        if (points <= 0) return Judgement.refuse("Amount must be positive.");
+        if (points > settings.maxQty()) return Judgement.refuse("At most " + settings.maxQty() + " XP per trade.");
+        if (store.shadowQty(XP_KEY) < points) return Judgement.refuse("The book holds only " + (long) Math.floor(store.shadowQty(XP_KEY)) + " XP right now.");
+        double unit = BackupMarketMath.playerBuyUnit(quote, economy.buyScale());
+        double total = points * unit;
+        boolean real = realMoneyLeg();
+        double balance = real ? economy.balance(player) : store.ledgerBalance(player);
+        if (balance + 1e-9 < total) {
+            return Judgement.refuse("Not enough " + (real ? "money" : "backup credit") + ": " + points + " XP costs " + fmt(total) + ", balance is " + fmt(balance) + ".");
+        }
+        return new Judgement(true, null, points, unit, total, real);
+    }
+
+    /** Execute an XP buy's money + book side; the caller grants the points. */
+    public TradeOutcome executeXpBuy(UUID player, String playerName, int points, long day, long nowMillis) {
+        Judgement j = judgeXpBuy(player, points);
+        if (!j.ok()) return TradeOutcome.refuse(j.refusal());
+        if (j.realMoney()) {
+            if (!economy.withdraw(player, j.total())) return TradeOutcome.refuse("The withdrawal failed — no money moved, no XP granted.");
+        } else if (!store.ledgerDebit(player, j.total())) {
+            return TradeOutcome.refuse("Not enough backup credit.");
+        }
+        store.shadowImport(XP_KEY, j.qty());
+        recordTrend(XP_KEY, j.qty(), true);
+        double balanceAfter = j.realMoney() ? economy.balance(player) : store.ledgerBalance(player);
+        if (j.realMoney()) store.refreshKnownBalance(player, balanceAfter, nowMillis);
+        store.logTrade(new SharedMarketStore.TradeLogEntry(day, playerName, player.toString(), XP_KEY, j.qty(), j.unitPrice(), -j.total(), balanceAfter));
+        store.save();
+        emit(MarketEvent.TRADE_BUY, data(
+                "player", player.toString(), "name", playerName, "item", XP_KEY,
+                "qty", String.valueOf(j.qty()), "unit", EventData.num(j.unitPrice()), "total", EventData.num(j.total()),
+                "real", j.realMoney() ? "1" : "0", "day", String.valueOf(day),
+                "shadow-after", EventData.num(store.shadowQty(XP_KEY)),
+                "balance-after", EventData.num(balanceAfter)), nowMillis);
+        return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney());
+    }
+
+    /** Judge an XP sell: the player's own points are the stock; the daily cap refuses rather than slices (§M12 total refusals). */
+    public Judgement judgeXpSell(UUID player, int points, int playerXpPoints, long day) {
+        Double quote = xpQuote();
+        if (quote == null) return Judgement.refuse("Experience is not priced in the book right now.");
+        if (points <= 0) return Judgement.refuse("Amount must be positive.");
+        if (points > settings.maxQty()) return Judgement.refuse("At most " + settings.maxQty() + " XP per trade.");
+        if (playerXpPoints < points) return Judgement.refuse("You hold " + playerXpPoints + " XP — not enough to sell " + points + ".");
+        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
+        double credit = points * unit;
+        if (!realMoneyLeg()) {
+            double headroom = BackupMarketMath.sellCreditHeadroom(store.soldToday(player, day), settings.dailySellCap());
+            if (credit > headroom + 1e-9) return Judgement.refuse("That sale would pass the daily sell cap (" + fmt(settings.dailySellCap()) + " credit/day) — XP sales are all-or-nothing.");
+        }
+        return new Judgement(true, null, points, unit, credit, realMoneyLeg());
+    }
+
+    /** Execute an XP sell's money + book side; the caller deducts the points first and restores them on refusal (the items order). */
+    public TradeOutcome executeXpSellMoney(UUID player, String playerName, int points, long day, long nowMillis) {
+        Double quote = xpQuote();
+        if (quote == null) return TradeOutcome.refuse("Experience is not priced in the book right now.");
+        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
+        double credit = points * unit;
+        boolean real = realMoneyLeg();
+        if (real) {
+            if (!economy.deposit(player, credit)) return TradeOutcome.refuse("The payment failed — sale cancelled, XP returned.");
+        } else {
+            store.ledgerCredit(player, credit);
+        }
+        store.addSoldToday(player, day, credit);
+        store.shadowExport(XP_KEY, points);
+        recordTrend(XP_KEY, points, false);
+        double balanceAfter = real ? economy.balance(player) : store.ledgerBalance(player);
+        if (real) store.refreshKnownBalance(player, balanceAfter, nowMillis);
+        store.logTrade(new SharedMarketStore.TradeLogEntry(day, playerName, player.toString(), XP_KEY, points, unit, credit, balanceAfter));
+        store.save();
+        emit(MarketEvent.TRADE_SELL, data(
+                "player", player.toString(), "name", playerName, "item", XP_KEY,
+                "qty", String.valueOf(points), "unit", EventData.num(unit), "total", EventData.num(credit),
+                "real", real ? "1" : "0", "day", String.valueOf(day),
+                "shadow-after", EventData.num(store.shadowQty(XP_KEY)),
+                "balance-after", EventData.num(balanceAfter),
+                "sold-day", String.valueOf(day), "sold-today-after", EventData.num(store.soldToday(player, day))), nowMillis);
+        return new TradeOutcome(true, null, points, unit, credit, balanceAfter, real);
+    }
+}

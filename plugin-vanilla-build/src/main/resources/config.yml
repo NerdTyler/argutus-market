@@ -1,0 +1,152 @@
+# ArgutusMarket — configuration. Every server-specific value lives
+# here; the code carries none (SPEC §M1, modularity rules).
+#
+# FEDERATION NOTICE (plain language, on purpose): with the
+# default settings below, a fresh install SEEDS its price book
+# once from the Argutus main market's public price feed, so a
+# new market is ready to go out of the box. The seed is a
+# one-time import of PUBLIC PRICES — nothing is ever sent from
+# your server anywhere: no balances, no trades, no telemetry.
+# Your book is your own from the moment it seeds and diverges
+# freely. To run entirely on your own book from scratch, set
+# market.book-source: own. In follow mode your market also
+# shares its trade TRENDS privately (Nostr DM) with your
+# upstream and its prices partly shape yours — one market, by
+# choice. See SPEC §M11.
+
+# This instance's id in the §M9 event stream. Two-server
+# deployments MUST give each instance a distinct id.
+instance-id: ""
+
+market:
+  # Where this market's price book comes from (§M11):
+  #   seed   — import the upstream book once at first run, then it is yours
+  #   follow — one market with the upstream: prices form from the
+  #            federation's combined demand (trend reports by Nostr DM)
+  #   own    — no upstream; the book is built locally
+  # While DivinityEconomy is live locally its snapshots own the
+  # book regardless — federation fills a book Divinity never priced.
+  book-source: seed
+  # The upstream market's npub. PUBLISH-TIME VALUE: the Argutus
+  # main market's npub goes here as the shipped default (filled
+  # in when that identity exists at publish/deploy time). Until
+  # then, seed/follow with an empty npub simply never connect.
+  upstream-npub: ""
+  # Relays the upstream book feed + federation DMs travel on.
+  # Empty = the built-in well-known public relays.
+  upstream-relays: []
+
+federation:
+  # Trend reports are exchanged on this cadence. Joining is
+  # automatic (§M11): a market's signed join message registers
+  # it — there is no whitelist and no approval step. What makes
+  # open joining safe is the fences below + the behavior check.
+  trend-window-minutes: 60
+  # Remote trends may move a price at most this % per sync window.
+  max-influence-percent: 5.0
+  # One reporter's per-item volume counted per window is capped here.
+  per-reporter-volume-cap: 1000
+  # npubs this hub refuses: their trend reports count for
+  # nothing and their joins are refused until un-revoked
+  # (/market federation unrevoke). Also settable in game:
+  # /market federation revoke <npub>.
+  denylist: []
+  # The behavior check (§M11): every reporting member is scored
+  # every window for consistency with its own published book,
+  # the combined curve, volume plausibility, manipulation
+  # patterns, and protocol hygiene.
+  behavior:
+    # Score cost per flag; clean windows restore this much.
+    flag-cost: 15
+    restore-per-clean-window: 2
+    # Below this score a member's influence scales down in proportion.
+    deweight-threshold: 70
+    # Below this score its reports are ignored (quarantine).
+    quarantine-threshold: 40
+    # Consecutive quarantined windows before auto-revocation.
+    quarantine-windows-to-revoke: 3
+    # Consistency tolerance (%) and how many bad windows flag.
+    consistency-tolerance-percent: 25
+    consistency-windows-to-flag: 2
+    # Windows of repeated cap-hitting before a plausibility flag.
+    cap-probe-windows-to-flag: 3
+    # Reported volume beyond this multiple of the federation norm flags.
+    plausibility-factor: 5.0
+    plausibility-windows-to-flag: 2
+
+# The shared store (§M8): ONE directory both server instances
+# read/write for the cross-server book. Relative paths resolve
+# under this plugin's data folder; an absolute path is used as-is.
+# For a two-server deployment, point BOTH instances at the same
+# mounted shared directory, e.g.:
+#   path: /mnt/shared/argutus-market
+shared-store:
+  path: shared
+
+price-book:
+  snapshot-retention-days: 7       # §50: rolling retention of the daily DivinityEconomy price snapshots
+  # §51.7: reference prices for items DivinityEconomy never prices
+  # (modded items, by registry key — namespace-agnostic: any
+  # non-minecraft key works, listed or not).
+  reference-prices: {}
+  default-reference-price: 1.0     # SCRAP value for UNLISTED modded items — deliberately ungenerous: a floor to start from, not a price
+
+backup-market:
+  daily-sell-cap: 400              # §51: max ledger credit one player can earn selling into the backup per day
+  max-qty: 640                     # §51: per-trade quantity cap on buys and sells
+
+xp-market:
+  enabled: true                    # §M12: the XP market (/xpbuy, /xpsell) — on by default
+  seed-price: 0.05                 # §M12: the reference seed price per XP point; the book's curve learns from real trade volume from there
+
+survival:
+  balance-snapshot-interval-minutes: 5   # §M7: how often player Divinity balances are swept into the balance book while Divinity lives (a snapshot also lands on plugin disable)
+  promotion-threshold-hours: 24          # §M7: continuous Divinity absence that promotes the shadow books to live (absence at startup promotes immediately when books exist)
+
+economy:
+  # Names the promoted (forever-mode) Vault economy reports for its currency.
+  currency-name-singular: coin
+  currency-name-plural: coins
+
+# The zone the market day (snapshot day, daily sell cap) rolls in.
+# Blank = the server's default zone.
+day-zone: ""
+
+# §M9 RECEIPTS (private): every committed economic act is written
+# to the file log in the shared store's events/ folder, always.
+# Listing relays here ALSO publishes those receipts as signed
+# Nostr events (kind 30078), signed by the market identity below
+# — to the relays listed here and NOWHERE else. Receipts contain
+# balances and per-player trades: point this at relays you
+# control.
+# Example (a relay of your own):
+#   relays:
+#     - wss://relay.berberian.us
+nostr:
+  # THE MARKET IDENTITY (§M10) — the operator's choice, three modes.
+  # A configured bunker wins; a configured own key wins over auto;
+  # with neither set, the plugin generates its own keypair on
+  # first run (kept in the data folder) — zero setup.
+  #
+  # DEDICATED KEY RULE: if you supply a key, use a key made ONLY
+  # for this market — NEVER a personal nsec. The plugin reads it
+  # once into the signer and never writes it anywhere else. For a
+  # key that never touches this server at all, use a bunker.
+  identity:
+    private-key: ""   # OWN KEY mode: hex or nsec1…, or env:VARIABLE_NAME
+    bunker: ""        # BUNKER mode: a NIP-46 bunker:// connection string, or env:VARIABLE_NAME
+  relays: []
+  # Pubkeys (hex or npub) whose receipts replay() will trust.
+  # Empty = trust only the market identity itself.
+  trusted-pubkeys: []
+
+# §M10 PUBLIC PRICE FEED: the market has its own Nostr identity
+# (generated on first run, kept in the data folder) and posts its
+# price book where anyone can follow it. PRICES AND BOOK STATE
+# ONLY — never balances, never trades. On by default; this one
+# switch turns it off. The relay list is overridable.
+nostr-feed:
+  enabled: true
+  relays: []                # empty = the built-in well-known public relays (relay.damus.io, nos.lol, relay.snort.social)
+  interval-minutes: 15      # republish at least this often
+  move-threshold-percent: 1.0   # …or sooner when any quote moves at least this much

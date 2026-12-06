@@ -1,0 +1,348 @@
+# Argutus Market — SPEC (§M)
+
+Argutus Market 0.1.0 is the standalone home of the market layer that
+previously lived inside ArgutusNPCs as SPEC §50 (price book), §51 (backup
+market), and §51.7 (modded-item reference market). The pricing logic is a
+faithful port — same numbers, same curves — with NPCs-internal services
+replaced by seams:
+
+| NPCs internal | Argutus Market seam |
+|---|---|
+| `MarketPriceHook` (reads DivinityEconomy files) | `economy/DivinityEconomyPort` behind `EconomyPort` |
+| `VaultEconomyHook` balances | `EconomyPort` balance/deposit/withdraw |
+| TownStore epoch day | host-supplied epoch day (config `day-zone`) |
+| Hub GUI | none in 0.1.0 — text commands only |
+
+## §M1 Purpose and provenance
+
+The plugin is **based on DivinityEconomy**: all money is Divinity money
+(through Vault/Divinity), and all baseline pricing derives from Divinity.
+The `EconomyPort` seam exists for adaptation — another economy can be
+implemented behind it — but the Divinity implementation is the shipped
+reference implementation and the default. Locked numbers, inherited from
+§50/§51/§51.7 and never retuned: shadow seed quantity **100**, elasticity
+**0.5**, scrap reference default **1.0**, daily sell cap **400**, per-trade
+max quantity **640**, snapshot retention **7 days**.
+
+## §M2 Item identity
+
+Items are registry keys only (`logic/ItemKeys`, ported from §51.7):
+`namespace:path`, canonical lowercase, vanilla items keyed by their
+`minecraft:` material name. There are no hardcoded item ids or namespaces
+anywhere; a namespace that does not exist yet resolves and prices end to
+end (proven by test). Modded = any key whose namespace is not `minecraft`.
+
+## §M3 The price book (§50)
+
+Quote order for any item: **live Divinity price → latest snapshot →
+reference book → no quote**. The §50 shadow book is explicitly a *snapshot
+cache of Divinity prices*: on cadence, live Divinity entries are recorded
+as a dated snapshot (retention 7 days) and the shadow stock is reconciled
+to the snapshot. Prices move on the mimic curve
+(`logic/PriceMath`): `price × (anchorQty / currentQty) ^ elasticity`
+evaluated on the shadow stock, which trades draw down (buys) and refill
+(sells). Admin price overrides (`/setvalue`) anchor the curve instead of
+the snapshot/reference basis until cleared.
+
+## §M4 The backup market (§51)
+
+Trades price off the book quote, scaled by the economy port's buy/sell
+scales. Per-item-class access, exactly as §51.7: **vanilla items trade
+only in outage/ledger mode; modded items trade at all times** (in real
+Divinity money while Divinity lives). The outage ledger is per-player,
+never negative, with the §51 daily sell cap (400, counted in money) and a
+persisted trade log. When Divinity returns before promotion, each
+player's positive ledger settles into Vault **exactly once** — the settle
+flag lives in the player's shared shard (§M8), so settle-once is global,
+and a failed deposit is retried, never double-paid.
+
+## §M5 The reference book (§51.7)
+
+Items Divinity never priced (modded items) price from the reference book:
+a config-seeded table (`price-book.reference-prices`, with
+`price-book.default-reference-price`, default 1.0 — the scrap value), a
+seed shadow stock of 100, and elasticity 0.5. From there the same
+shadow-learning curve applies: real trade volume moves the price.
+
+## §M6 The EconomyPort seam
+
+`EconomyPort` exposes: liveness, live price entries, buy/sell scales, and
+balance/deposit/withdraw. `DivinityEconomyPort` is the reference
+implementation (liveness = the DivinityEconomy plugin present and
+enabled; prices read from its `materials.yml`/`config.yml` with
+mtime-based refresh; money via Vault's registered economy, re-resolved
+per call). `NoOpEconomyPort` exists for tests and closed operation.
+
+## §M7 Survival: MIRRORING → OUTAGE → (SETTLE | PROMOTION)
+
+Two continuous shadow books: **prices** (§M3 snapshots) and **balances**
+(every player's Divinity/Vault balance swept on a config interval,
+default 5 minutes, plus a sweep on plugin disable).
+
+- **MIRRORING** — Divinity live. Books mirror; modded items trade in real
+  money; vanilla items are Divinity's own market.
+- **OUTAGE** — Divinity down. The §51 ledger market opens for vanilla
+  items; modded trading continues in the ledger. Outage mode has **no
+  expiry**.
+- **SETTLE** — Divinity returns before promotion: settle-once (§M4),
+  outage closes, books resume mirroring.
+- **PROMOTION (forever mode)** — Divinity absent at startup *with money
+  books present*, or absent continuously beyond the config threshold
+  (default 24h): the shadow books promote to live. The plugin registers
+  itself as the Vault economy provider, seeded per player as
+  **last snapshot balance + ledger delta since the snapshot**. Prices
+  serve from the book. Promotion is **STICKY** — never auto-handback; an
+  admin runs `/market handback`, which diffs the promoted book against
+  real Divinity balances and transfers the differences, aborting safely
+  (restoring promoted state) if any leg fails.
+- **CLOSED** — no books at all (fresh server, Divinity never present):
+  the market cannot invent prices or balances and stays closed. A price
+  book alone (e.g. a federated seed) is never a promotion basis — only
+  money history is.
+
+## §M8 Cross-server: one book, two doors
+
+Everything economic lives in ONE shared store directory (config
+`shared-store.path`, default `shared/` under the data folder): the book
+file (`market-book.yml` — shadow, snapshots, overrides, outage and
+promotion state) and per-player shards (`players/<uuid>.yml` — balance
+book, ledger, sold-today, settle flags, promoted live balance). Instances
+reload the book on mtime change and shards on read, so a trade, snapshot,
+or delta on one instance is visible to the other on its next read.
+Settle flags inside the player's shard make settle-once **global**.
+**Promotion is global**: the flag lives in the shared book; whichever
+instance crosses the threshold promotes the shared books and the other
+serves identically. Handback is one global admin act. There is never a
+split state.
+
+## §M9 Receipts: the store decides, the events remember
+
+Every committed economic act — trade buy/sell, balance snapshot sweep,
+settle, promotion, handback, transfer, admin balance/value/stock acts,
+federation join/revoke/behavior steps — emits ONE event carrying
+everything needed to rebuild: actor/player id, item key, qty, price,
+balance delta, resulting ledger-relevant state, timestamp, instance id.
+Events are append-only and **hash-chained** (each names the previous
+event's id). Numeric state rides in two delimited encodings (price
+tables, balance tables) at full double precision, so a replay rebuilds
+*exactly*.
+
+Two implementations behind `EventLogPort`: a **file log** (default; one
+JSONL file per instance in the shared events directory) and a **Nostr
+log** (kind **30078**, NIP-78 application data; content = the event
+payload as JSON; signed with the market identity, §M10). The log
+**authorizes nothing**: spend/quote paths never read it. Its only reader
+is `/market rebuild` (admin, two-step): replay into a FRESH candidate
+store, diff against live, report. Promoting the candidate is a separate
+explicit admin act (`/market rebuild promote`, two-step) that refuses
+while the diff is non-empty and is itself logged. The rebuild drill —
+script a history, burn the store, rebuild from the stream (file log, and
+Nostr log against an in-test fake relay), diff must be empty — is a test
+in the suite, not a promise.
+
+## §M10 Identity and the public feed
+
+The market has ONE Nostr identity, used for the kind-0 profile, the
+public price feed, and the receipt log (one key does every job). Three
+modes, config-selected:
+
+- **AUTO** (default): the plugin generates its own keypair on first run
+  (stored in the host data folder, 0600 — never in the repo).
+- **OWN KEY**: the operator supplies a dedicated keypair's `nsec` in host
+  config/env. It is read once into the signer and never written anywhere
+  else — not into events, not into logs (a test runs every output path
+  with a known key and asserts the secret appears in none, in hex or
+  bech32 form).
+- **BUNKER**: a NIP-46 remote-signer connection string; the key never
+  touches the server. The signer verifies every event the bunker returns
+  before publishing it.
+
+**Use a DEDICATED key for the market — never a personal nsec.** The
+bunker mode exists for operators who want the key off the box entirely.
+The plugin never asks for, logs, or transmits a personal identity key.
+
+**The public price feed is on by default**: the book's current quotes as
+signed kind-30078 events (`d=price-book`) from the market identity to a
+short built-in list of well-known public relays (config-overridable, one
+switch turns the feed off; republishes when a quote moves beyond the
+config threshold or on the config interval). Two streams, two content
+rules, stated plainly: **the feed carries prices and book state only —
+never balances, never per-player trades, never ledger data. Receipts go
+only to owner-configured relays (or the file log). Economic data never
+goes to public relays.** `/market status` shows the active npub and
+which mode set it.
+
+## §M11 Federation: one market, by choice
+
+Book source, config `market.book-source`:
+
+- **seed** — at first run, import the upstream market's signed public
+  book once (signature verified against `market.upstream-npub`;
+  unsigned or wrongly-signed books are rejected). From then on the book
+  is the operator's own and diverges freely. No trends are ever sent or
+  counted in seed mode.
+- **own** — no upstream; the book is built locally. The market may still
+  *be* a hub: markets that join it steer its prices as below.
+- **follow** — one shared demand pool with the federation.
+
+The default for a fresh install is `seed` from the default upstream, so
+a new market is ready out of the box. **The notice is a requirement, not
+decoration**: the shipped config carries it as its header comment, the
+console logs it on first run, and `/market status` permanently shows the
+book source. Consuming the feed **sends nothing** from the adopter's
+server — no balances, no trades, no telemetry; it is a subscription to
+public signed events, full stop.
+
+**Follow mode — one demand pool.** Each participating market computes an
+item's price from the *combined* trade volume of the whole federation:
+the mimic curve evaluated on (local volume + all accepted remote volume)
+for the window. Influence flows both ways — the hub's prices move from
+its followers' trends too. Local money never moves between servers; only
+demand signals do. **Trend reports travel as NIP-17 gift-wrapped DMs**
+between market identities (per item: buy volume, sell volume, window
+bounds) — volumes are not public data; the public feed stays
+prices-only. A market may report to multiple upstreams; an upstream
+aggregates and sends its aggregate back downstream.
+
+**Joining is approved by the act itself.** On first run with federation
+active, the install mints its identity and sends a signed join DM
+(npub, display name, relay endpoints) to its upstream. A well-formed,
+validly-signed join *registers* the sender in the hub's federation
+registry (npub, name, first seen, last report) — no whitelist, no
+approval step, no auto-accept switch. Malformed or unsigned joins
+register nothing (an unsigned DM cannot even be unwrapped and read).
+The operator's control is the **denylist** (config +
+`/market federation revoke <npub>`): a revoked member's reports are
+ignored and its joins refused until the operator un-revokes it
+(`/market federation unrevoke`). The registry, denylist, and trust
+scores persist across restarts (behavior counters are working state and
+restart fresh).
+
+**Bounded influence is what makes open joining safe.** Remote trends
+can move a price at most a config % per sync window (default **5%**),
+regardless of reported volume; each reporter's per-item counted volume
+is capped (default 1000). A lying reporter can nudge, never swing.
+
+**The behavior check.** The hub scores every reporting member every
+sync window (deterministic, statistical — it scores consistency, it
+does not claim to prove intent):
+
+1. *Self-consistency* — reported volumes vs the member's own published
+   book: volume that large should have moved its prices along the
+   curve; persistent mismatch flags.
+2. *Curve consistency* — the member's published prices vs what the
+   combined-volume curve predicts from its reports; sustained
+   divergence flags.
+3. *Volume plausibility* — reported volume vs the federation's
+   per-item norms; sustained outliers and repeated cap-hitting
+   (probing the cap window after window) flag.
+4. *Manipulation patterns* — offsetting buy/sell volume on the same
+   item in one window (wash), alternating-sign nets window after
+   window (pump shaping).
+5. *Protocol hygiene* — malformed reports, replayed windows (rejected
+   + flagged), clock-skew abuse.
+
+**The ladder** (thresholds config-tunable; every step written to the
+event log and surfaced to the operator): each member carries a trust
+score (start 100; a flag costs 15 by default; a clean window restores
+2). Below the de-weight threshold (70) the member's influence scales
+down proportionally. Below the quarantine threshold (40) its reports
+are ignored entirely and the operator is alerted. Sustained quarantine
+across a config number of consecutive windows (default 3) auto-revokes
+it into the denylist, operator alerted; **reinstatement is the
+operator's act**. `/market status` shows per-member score, weight, and
+active flags; the operator can override any step by command
+(`/market federation weight|lift|reinstate|revoke`).
+
+Tyler's market is the shipped default hub (its npub is the default
+`market.upstream-npub`, filled in at publish time) — but the protocol
+is symmetric: any market can be an upstream. "Main" is a default, not
+a privilege baked into code. Tyler's own servers run `own` — they ARE
+the main market.
+
+`/market status` in follow mode shows: upstream npub, federation size,
+last trend sync time, and current remote-influence share. The first-run
+notice in follow mode adds: your market's trade trends are shared
+privately with your upstream and its prices partly shape yours — one
+market, by choice.
+
+## §M12 The XP market
+
+Experience points are a priced commodity in the shared book under the
+reserved synthetic key **`argutusmarket:xp`** — internal, documented;
+not an item, and it never appears in item surfaces (`/search`, tab
+completion). Price basis: the config reference seed
+(`xp-market.seed-price`, default 0.05), then the same shadow-learning
+curve as items from real trade volume — so the XP price is shared
+across both servers like every price. `/xpbuy <amount>` /
+`/xpsell <amount>` (amounts in experience points, two-step confirm)
+flow through the same service, event log, and trading gate as item
+trades. Sell deducts XP points from the player's total experience and
+credits money at the book price; buy debits money and adds XP points.
+**Refusals are clean and total** — insufficient XP, insufficient
+funds, or no book price: no partial fills, both balances untouched.
+Config-gated as `xp-market.enabled`, **default TRUE**.
+
+## §M13 Command parity
+
+Parity is deliberate: the switchover from NPCs' built-in market and
+from Divinity changes nothing a player types. One implementation backs
+every surface.
+
+NPCs backup market (primary legacy surface):
+
+| Command | Shape |
+|---|---|
+| `/backupmarket` | `[balance\|info\|buy\|sell]`, two-step confirm on trades |
+| `/market` | alias surface on the same handlers (`price` ≈ `info`), plus `status`, `handback`, `rebuild`, `federation` |
+
+DivinityEconomy 4.0.0 set (the primary parity target; verified against
+the shipped jar's plugin.yml):
+
+| Command | Shape |
+|---|---|
+| `/buy` `/sell` | `<material> <amount>`, two-step confirm |
+| `/sellall` | `[items...]` with `!<exclusions>`, two-step confirm |
+| `/handbuy` `/handsell` | `<amount>` (main-hand item) |
+| `/value` | `<material> <amount>` |
+| `/information` `/handinformation` | book quote |
+| `/handvalue` | `<amount>` |
+| `/balance` | `[player]`, aliases `bal`, `cash`, `money` |
+| `/baltop` | command `listbalances`, `[page]` |
+| `/search` | command `listitems`, `<item> <order type> [page]` |
+| `/sendcash` | `<player> <amount>` — a Vault transfer in every mode; in promoted mode it draws on the promoted book |
+| `/xpbuy` `/xpsell` | §M12 |
+| admin `/editbal` `/setbal` `/clearbal` | balance admin (ledger/promoted modes), two-step confirm |
+| admin `/setvalue` (alias `setprice`), `/setstock` | against the price book |
+
+Item arguments accept Divinity-style material names for vanilla AND
+full registry keys for modded — a superset of Divinity's grammar; a
+Divinity-shaped command line parses identically.
+
+**Collision rule**: while DivinityEconomy is installed, its
+registrations answer the bare names — it is the live economy.
+Argutus' identical commands are understudies (namespaced fallback) and
+take over the bare names the moment Divinity is absent. Never fight
+Divinity for a live command.
+
+**Divinity-only surfaces with no Argutus equivalent in 0.1.0** (named
+plainly): the enchant market (`ebuy`, `esell`, `evalue`, `einfo`,
+`esellall`, `ehandvalue`), economy mail (`readmail`, `clearmail`),
+`ehelp`. If Divinity dies forever, those surfaces die with it in this
+version.
+
+## §M14 Config reference (abridged)
+
+`market.book-source` (seed|follow|own), `market.upstream-npub`,
+`market.upstream-relays`; `federation.trend-window-minutes`,
+`federation.max-influence-percent`, `federation.per-reporter-volume-cap`,
+`federation.denylist`, `federation.behavior.*` (the §M11 ladder);
+`shared-store.path`; `price-book.snapshot-retention-days`,
+`price-book.reference-prices`, `price-book.default-reference-price`;
+`backup-market.daily-sell-cap`, `backup-market.max-qty`;
+`survival.promotion-threshold-hours`,
+`survival.balance-snapshot-interval-minutes`; `nostr.identity.private-key`,
+`nostr.identity.bunker`, `nostr.relays`, `nostr.trusted-pubkeys`;
+`price-feed.enabled`, `price-feed.relays`, `price-feed.move-threshold-percent`,
+`price-feed.interval-minutes`; `xp-market.enabled`, `xp-market.seed-price`;
+`day-zone`. Every server-specific value is config; defaults are neutral.

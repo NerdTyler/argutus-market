@@ -1,0 +1,111 @@
+name: ArgutusMarket
+version: 0.1.0
+main: com.argutus.market.ArgutusMarket
+api-version: '1.21'
+author: Gord (for Argutus Gaming)
+description: ArgutusMarket - the market layer standalone. A snapshot-cache price book and outage backup market based on DivinityEconomy, cross-server by shared store, able to outlive DivinityEconomy permanently (forever mode).
+softdepend: [Vault, DivinityEconomy]
+commands:
+  backupmarket:
+    description: The backup market - prices and trading against the Divinity price book (the primary command; identical to the ArgutusNPCs built-in)
+    usage: /backupmarket [balance|info|buy|sell]
+    permission: argutusmarket.use
+  market:
+    description: Alias surface for /backupmarket - the same handlers, plus status and admin tooling
+    usage: /market [status|price|buy|sell|balance|handback|rebuild]
+    permission: argutusmarket.use
+  # The DivinityEconomy parity set (§M5): Divinity's own names and
+  # shapes. While Divinity is installed its registrations answer
+  # the bare names; these are the understudies that take over,
+  # invisibly, when it is gone.
+  buy:
+    description: Buy from the market book (Divinity parity)
+    usage: /buy <material> <amount>
+    permission: argutusmarket.use
+  sell:
+    description: Sell to the market book (Divinity parity)
+    usage: /sell <material> <amount>
+    permission: argutusmarket.use
+  sellall:
+    description: Sell everything tradeable in your inventory (Divinity parity; !<item> excludes)
+    usage: /sellall [items...]
+    permission: argutusmarket.use
+  handbuy:
+    description: Buy more of the item in your hand (Divinity parity)
+    usage: /handbuy <amount>
+    permission: argutusmarket.use
+  handsell:
+    description: Sell the item in your hand (Divinity parity)
+    usage: /handsell <amount>
+    permission: argutusmarket.use
+  value:
+    description: What an amount of an item is worth at the book (Divinity parity)
+    usage: /value <material> <amount>
+    permission: argutusmarket.use
+  information:
+    description: The book's quote for an item (Divinity parity)
+    usage: /information <material>
+    permission: argutusmarket.use
+  handinformation:
+    description: The book's quote for the item in your hand (Divinity parity)
+    usage: /handinformation
+    permission: argutusmarket.use
+  handvalue:
+    description: What an amount of the item in your hand is worth (Divinity parity)
+    usage: /handvalue <amount>
+    permission: argutusmarket.use
+  balance:
+    description: Your balance (or another player's) (Divinity parity)
+    usage: /balance [player]
+    permission: argutusmarket.use
+    aliases: [bal, cash, money]
+  listbalances:
+    description: Top balances (Divinity parity)
+    usage: /baltop [page]
+    permission: argutusmarket.use
+    aliases: [baltop]
+  listitems:
+    description: Search the book's items (Divinity parity)
+    usage: /search <item> <order type> [page]
+    permission: argutusmarket.use
+    aliases: [search]
+  sendcash:
+    description: Pay another player (Divinity parity)
+    usage: /sendcash <player> <amount>
+    permission: argutusmarket.use
+  xpbuy:
+    description: Buy experience points from the book (Divinity parity, XP market)
+    usage: /xpbuy <amount>
+    permission: argutusmarket.use
+  xpsell:
+    description: Sell experience points to the book (Divinity parity, XP market)
+    usage: /xpsell <amount>
+    permission: argutusmarket.use
+  editbal:
+    description: (Admin) Adjust a balance by a delta in outage/forever modes
+    usage: /editbal <player> <delta>
+    permission: argutusmarket.admin
+  setbal:
+    description: (Admin) Set a balance in outage/forever modes
+    usage: /setbal <player> <amount>
+    permission: argutusmarket.admin
+  clearbal:
+    description: (Admin) Clear a balance in outage/forever modes
+    usage: /clearbal <player>
+    permission: argutusmarket.admin
+  setvalue:
+    description: (Admin) Re-anchor an item's book price
+    usage: /setvalue <item> <price>
+    permission: argutusmarket.admin
+    aliases: [setprice]
+  setstock:
+    description: (Admin) Set an item's book stock
+    usage: /setstock <item> <qty>
+    permission: argutusmarket.admin
+permissions:
+  argutusmarket.use:
+    description: Use /market
+    default: true
+  argutusmarket.admin:
+    description: Administer the market (forever-mode handback)
+    default: op
