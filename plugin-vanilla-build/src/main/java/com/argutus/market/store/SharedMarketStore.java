@@ -11,6 +11,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -136,6 +137,8 @@ public final class SharedMarketStore {
     private boolean promoted = false;
     private long promotedStamp = 0;
     private long bookMtime = -1;
+    /** §M20 (0.4.0): admin-banned keys (items and enchant: keys) — Divinity's /banitem + /banenchant ALLOWED toggle. A banned key does not trade. */
+    private final Set<String> bannedKeys = new LinkedHashSet<>();
     // per-player shards (cache; disk is the shared truth)
     private final Map<UUID, PlayerShard> shards = new HashMap<>();
 
@@ -304,6 +307,23 @@ public final class SharedMarketStore {
     public Double priceOverride(String key) {
         return priceOverrides.get(key);
     }
+
+    // ------------------------------------------------------------ admin bans (§M20: /banitem, /banenchant)
+
+    /** Ban or unban one key (an item key or an enchant: key) — Divinity's ALLOWED toggle as an operator act, persisted in the book. */
+    public void setBanned(String key, boolean banned) {
+        if (key == null || key.isEmpty()) return;
+        if (banned) bannedKeys.add(key);
+        else bannedKeys.remove(key);
+    }
+
+    /** Whether one key is admin-banned right now: a banned key has no quote and does not trade. */
+    public boolean isBanned(String key) {
+        return key != null && bannedKeys.contains(key);
+    }
+
+    /** Every banned key, in ban order. */
+    public Set<String> bannedKeys() { return Set.copyOf(bannedKeys); }
 
     /** Set one item's shadow stock to an exact value — the /setstock act (modded keys live in the reference shadow). */
     public void setShadowQty(String itemKey, double qty) {
@@ -809,6 +829,7 @@ public final class SharedMarketStore {
         m.put("imported-basis", new LinkedHashMap<>(importedBasis));
         m.put("divinity-import-stamp", divinityImportStamp);
         m.put("price-overrides", new LinkedHashMap<>(priceOverrides));
+        m.put("banned-keys", new ArrayList<>(bannedKeys));
         m.put("book-seeded", bookSeeded);
         m.put("default-reference-price", defaultReferencePrice);
         m.put("reference-shadow", new LinkedHashMap<>(referenceShadow));
@@ -827,6 +848,7 @@ public final class SharedMarketStore {
         importedBasis.clear();
         divinityImportStamp = 0;
         priceOverrides.clear();
+        bannedKeys.clear();
         bookSeeded = false;
         referenceShadow.clear();
         defaultReferencePrice = 1.0;
@@ -878,6 +900,9 @@ public final class SharedMarketStore {
         divinityImportStamp = m.get("divinity-import-stamp") instanceof Number n ? n.longValue() : 0;
         if (m.get("price-overrides") instanceof Map<?, ?> om) {
             om.forEach((k, v) -> { if (k instanceof String ks && v instanceof Number vn) priceOverrides.put(ks, vn.doubleValue()); });
+        }
+        if (m.get("banned-keys") instanceof List<?> bk) {
+            for (Object o : bk) if (o instanceof String ks && !ks.isEmpty()) bannedKeys.add(ks);
         }
         bookSeeded = Boolean.TRUE.equals(m.get("book-seeded"));
         defaultReferencePrice = m.get("default-reference-price") instanceof Number n ? Math.max(0, n.doubleValue()) : 1.0;

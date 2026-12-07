@@ -1,11 +1,11 @@
 name: ArgutusMarket
-version: 0.3.2-hybrid1
+version: 0.4.0-hybrid1
 main: com.argutus.market.ArgutusMarket
 api-version: '1.21'
 author: Gord (for Argutus Gaming)
 description: ArgutusMarket - the market layer standalone. Its own price book and economy (standalone by default since 0.3.0), cross-server by Nostr relay sync, with cross-server mail. DivinityEconomy is an optional one-time import source and legacy-mirror source only - never a runtime dependency.
 depend: [Vault]
-softdepend: [DivinityEconomy]
+softdepend: [DivinityEconomy, PlaceholderAPI]
 # §M18 (0.3.1): this plugin registers its Vault economy during
 # onLoad in standalone mode; loadbefore makes it explicit that
 # ArgutusCompanies and ArgutusFactions load (and enable) after
@@ -44,26 +44,32 @@ commands:
     description: Buy more of the item in your hand (Divinity parity)
     usage: /handbuy <amount>
     permission: argutusmarket.use
+    aliases: [hb]
   handsell:
     description: Sell the item in your hand (Divinity parity)
     usage: /handsell <amount>
     permission: argutusmarket.use
+    aliases: [hs]
   value:
     description: What an amount of an item is worth at the book (Divinity parity)
     usage: /value <material> <amount>
     permission: argutusmarket.use
+    aliases: [val]
   information:
     description: The book's quote for an item (Divinity parity)
     usage: /information <material>
     permission: argutusmarket.use
+    aliases: [materialinfo, minfo, iteminfo]
   handinformation:
     description: The book's quote for the item in your hand (Divinity parity)
     usage: /handinformation
     permission: argutusmarket.use
+    aliases: [handinfo]
   handvalue:
     description: What an amount of the item in your hand is worth (Divinity parity)
     usage: /handvalue <amount>
     permission: argutusmarket.use
+    aliases: [hv]
   balance:
     description: Your balance (or another player's) (Divinity parity)
     usage: /balance [player]
@@ -73,32 +79,37 @@ commands:
     description: Top balances (Divinity parity)
     usage: /baltop [page]
     permission: argutusmarket.use
-    aliases: [baltop]
+    aliases: [baltop, bt, listbal]
   listitems:
     description: Search the book's items (Divinity parity)
     usage: /search <item> <order type> [page]
     permission: argutusmarket.use
-    aliases: [search]
+    aliases: [search, itemlist, itemslist, items, find]
   sendcash:
     description: Pay another player (Divinity parity)
     usage: /sendcash <player> <amount>
     permission: argutusmarket.use
+    aliases: [pay, transfer]
   xpbuy:
     description: Buy experience points from the book (Divinity parity, XP market)
     usage: /xpbuy <amount>
     permission: argutusmarket.use
+    aliases: [xpb, expbuy, levelup]
   xpsell:
     description: Sell experience points to the book (Divinity parity, XP market)
     usage: /xpsell <amount>
     permission: argutusmarket.use
+    aliases: [xps, expsell, leveldown]
   ebuy:
     description: Buy enchant levels onto the item in your hand (Divinity parity, enchant market)
     usage: /ebuy <enchant> <levels>
     permission: argutusmarket.use
+    aliases: [eb]
   esell:
     description: Sell enchant levels from the item in your hand (Divinity parity, enchant market)
     usage: /esell <enchant> <levels>
     permission: argutusmarket.use
+    aliases: [es]
   esellall:
     description: Strip every enchant from the item in your hand and sell the levels (Divinity parity, enchant market)
     usage: /esellall
@@ -107,26 +118,32 @@ commands:
     description: What levels of an enchant are worth at the book (Divinity parity, enchant market)
     usage: /evalue <enchant> <levels>
     permission: argutusmarket.use
+    aliases: [ev]
   einfo:
     description: The book's per-level quote for an enchant (Divinity parity, enchant market)
     usage: /einfo <enchant>
     permission: argutusmarket.use
+    aliases: [ei]
   ehandvalue:
     description: What the enchants on the item in your hand are worth (Divinity parity, enchant market)
     usage: /ehandvalue
     permission: argutusmarket.use
+    aliases: [ehv]
   editbal:
     description: (Admin) Adjust a balance by a delta in outage/forever modes
     usage: /editbal <player> <delta>
     permission: argutusmarket.admin
+    aliases: [adjustbal]
   setbal:
     description: (Admin) Set a balance in outage/forever modes
     usage: /setbal <player> <amount>
     permission: argutusmarket.admin
+    aliases: [setcash, setbalance]
   clearbal:
     description: (Admin) Clear a balance in outage/forever modes
     usage: /clearbal <player>
     permission: argutusmarket.admin
+    aliases: [clearcash]
   setvalue:
     description: (Admin) Re-anchor an item's book price
     usage: /setvalue <item> <price>
@@ -135,6 +152,42 @@ commands:
   setstock:
     description: (Admin) Set an item's book stock
     usage: /setstock <item> <qty>
+    permission: argutusmarket.admin
+    aliases: [setquantity]
+  ping:
+    description: Answers Pong! (Divinity parity)
+    usage: /ping
+    permission: argutusmarket.use
+  ehelp:
+    description: The market's command listing (Divinity parity)
+    usage: /ehelp [page|command|search term]
+    permission: argutusmarket.use
+    aliases: [de]
+  esetvalue:
+    description: (Admin) Re-anchor an enchant's book price (Divinity parity)
+    usage: /esetvalue <enchant> <price>
+    permission: argutusmarket.admin
+    aliases: [esetprice]
+  esetstock:
+    description: (Admin) Set an enchant's book stock (Divinity parity)
+    usage: /esetstock <enchant> <qty>
+    permission: argutusmarket.admin
+    aliases: [esetquantity]
+  banitem:
+    description: (Admin) Ban or unban an item at the book - a banned key does not trade (Divinity parity)
+    usage: /banitem <item> <true|false>
+    permission: argutusmarket.admin
+  banenchant:
+    description: (Admin) Ban or unban an enchant at the book - a banned key does not trade (Divinity parity)
+    usage: /banenchant <enchant> <true|false>
+    permission: argutusmarket.admin
+  reload:
+    description: (Admin) Reload market data or config from disk (Divinity parity). Note - this shadows Bukkit's built-in /reload while the plugin is enabled, exactly as Divinity's registration did.
+    usage: /reload <materials|enchants|potions|entities|experience|config|all>
+    permission: argutusmarket.admin
+  save:
+    description: (Admin) Flush market data or config to disk (Divinity parity)
+    usage: /save <materials|enchants|potions|entities|experience|config|all>
     permission: argutusmarket.admin
 permissions:
   argutusmarket.use:

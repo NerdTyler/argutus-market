@@ -182,6 +182,26 @@ xp-market:
   enabled: true                    # §M12: the XP market (/xpbuy, /xpsell) — on by default
   seed-price: 0.05                 # §M12: the reference seed price per XP point; the book's curve learns from real trade volume from there
 
+# SELL RULES (§M20, 0.4.0): how material sells treat imperfect
+# items — Divinity's behaviour, with Divinity's LIVE values as
+# the defaults (its config: Item Damage Scaling on, Ignore Named
+# Items true). Every sell door honours them: the parity
+# commands, /backupmarket, /sellall, and the GUI hub.
+sell-rules:
+  # A damaged item sells pro-rata by its REMAINING durability
+  # (Divinity's Item Damage Scaling). Off = full price regardless.
+  damage-scaling: true
+  # Items with a custom name or lore are REFUSED on material
+  # sells (Divinity's Ignore Named Items — "ignore" as in the
+  # market ignores them; its locale refuses the sale). Off =
+  # named/lored items sell like plain ones.
+  ignore-named-items: true
+  # Enchanted items are REFUSED on material sells (Divinity's
+  # material-manager behaviour: "%s is enchanted.") — their
+  # enchants trade at the enchant desk instead. Off = enchanted
+  # items sell at their material price.
+  refuse-enchanted-items: true
+
 survival:
   balance-snapshot-interval-minutes: 5   # §M7: how often player Divinity balances are swept into the balance book while Divinity lives (a snapshot also lands on plugin disable)
   promotion-threshold-hours: 24          # §M7: continuous Divinity absence that promotes the shadow books to live (absence at startup promotes immediately when books exist)

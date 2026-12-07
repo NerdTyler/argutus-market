@@ -17,6 +17,12 @@ public interface DivinityDataSource {
     /** Divinity's item table (canonical material name → entry), the materials.yml shape. */
     Map<String, EconomyPort.LiveEntry> materials();
 
+    /** Divinity's potion-variant table (variant token → entry), the potions.yml shape (§M20). Default: none — sources that predate the variant tables import exactly as before. */
+    default Map<String, EconomyPort.LiveEntry> potions() { return Map.of(); }
+
+    /** Divinity's entity-spawner table (spawner token → entry), the entities.yml shape (§M20). Default: none. */
+    default Map<String, EconomyPort.LiveEntry> entities() { return Map.of(); }
+
     /** Divinity's enchant table (market enchant keys → entry), the enchants.yml shape. */
     Map<String, EconomyPort.LiveEntry> enchants();
 

@@ -1,6 +1,8 @@
 package com.argutus.market.command;
 
 import com.argutus.market.ArgutusMarket;
+import com.argutus.market.logic.AmountWords;
+import com.argutus.market.logic.ItemAliases;
 import com.argutus.market.logic.ItemKeys;
 import com.argutus.market.service.MarketService;
 import com.argutus.market.service.RebuildManager;
@@ -57,6 +59,7 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
     private java.util.function.Consumer<Player> guiOpener;
     private java.util.function.Function<Boolean, MarketService.ImportResult> importer;
     private MailCommands mailCommands;
+    private ItemAliases aliases = ItemAliases.empty();
 
     public MarketCommands(ArgutusMarket plugin, MarketService service, RebuildManager rebuilds) {
         this.plugin = plugin;
@@ -72,6 +75,24 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
 
     /** Wire the mail surface (§M17, 0.3.0): /market mail|linknpub|unlinknpub delegate to it. */
     public void setMailCommands(MailCommands mailCommands) { this.mailCommands = mailCommands; }
+
+    /** Wire Divinity's alias table (§M20): item arguments resolve shorthand names through it, canonical first. */
+    public void setItemAliases(ItemAliases aliases) { this.aliases = aliases == null ? ItemAliases.empty() : aliases; }
+
+    /** Resolve a typed item argument to its book key (§M20 — GAP-21): canonical first, the alias table second. */
+    String resolveItemKey(String arg) {
+        String key = ItemKeys.keyOf(arg);
+        if (isKnownKey(key)) return key;
+        String aliased = aliases.resolveItemKey(arg);
+        return aliased != null ? aliased : key;
+    }
+
+    private boolean isKnownKey(String key) {
+        if (key == null || key.isEmpty()) return false;
+        if (ItemKeys.isModdedKey(key)) return true;
+        if (VariantItems.create(key, 1) != null) return true;
+        return service.bookQuote(key) != null;
+    }
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
@@ -246,7 +267,7 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
 
     private void price(Player p, String[] args, String label) {
         if (args.length < 2) { p.sendMessage("§eUsage: /" + label + " info <item>"); return; }
-        String key = ItemKeys.keyOf(args[1]);
+        String key = resolveItemKey(args[1]);
         String gate = service.itemGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
         Double quote = service.bookQuote(key);
@@ -257,66 +278,100 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
     }
 
     private void buy(Player p, String[] args, String label) {
-        if (args.length < 3) { p.sendMessage("§eUsage: /" + label + " buy <item> <qty>"); return; }
-        String key = ItemKeys.keyOf(args[1]);
+        if (args.length < 3) { p.sendMessage("§eUsage: /" + label + " buy <item> <qty|max>"); return; }
+        String key = resolveItemKey(args[1]);
         String gate = service.itemGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
-        int want = parseQty(args[2]);
+        // §M20 (GAP-23): the legacy door speaks the same amount language —
+        // max fills the free space for the item, as at the parity door.
+        int want = AmountWords.isKeyword(args[2])
+                ? VariantItems.freeSpaceFor(p.getInventory(), key)
+                : parseQty(args[2]);
         if (want <= 0) { p.sendMessage("§cQuantity must be a positive number."); return; }
-        Material mat = Material.matchMaterial(key);
-        if (mat == null) { p.sendMessage("§c" + key + " cannot be held as an item."); return; }
+        if (VariantItems.create(key, 1) == null) { p.sendMessage("§c" + key + " cannot be held as an item."); return; }
         var j = service.judgeBuy(p.getUniqueId(), key, want);
         if (!j.ok()) { p.sendMessage("§c" + j.refusal()); pending.remove(p.getUniqueId()); return; }
         if (!confirmArmed(p, "buy", key, j.qty())) {
             p.sendMessage("§eBuy " + j.qty() + "× " + key + " for " + fmt(j.total()) + (j.realMoney() ? "" : " backup credit")
-                    + "? Run /" + label + " buy " + args[1] + " " + j.qty() + " again to confirm.");
+                    + "? Run /" + label + " buy " + args[1] + " " + args[2] + " again to confirm.");
             return;
         }
         pending.remove(p.getUniqueId());
         var out = service.executeBuy(p.getUniqueId(), p.getName(), key, want, plugin.dayIndex(), System.currentTimeMillis());
         if (!out.ok()) { p.sendMessage("§c" + out.refusal()); return; }
-        var leftover = p.getInventory().addItem(new ItemStack(mat, out.qty()));
-        leftover.values().forEach(it -> p.getWorld().dropItemNaturally(p.getLocation(), it));
+        ItemStack delivery = VariantItems.create(key, out.qty());
+        if (delivery != null) {
+            var leftover = p.getInventory().addItem(delivery);
+            leftover.values().forEach(it -> p.getWorld().dropItemNaturally(p.getLocation(), it));
+        }
         p.sendMessage("§aBought " + out.qty() + "× " + key + " for " + fmt(out.total()) + (out.realMoney() ? ". Balance: " : " backup credit. Balance: ")
                 + fmt(out.balanceAfter()) + ".");
     }
 
     private void sell(Player p, String[] args, String label) {
-        if (args.length < 2) { p.sendMessage("§eUsage: /" + label + " sell <item> <qty> | sell hand"); return; }
-        Material mat;
+        if (args.length < 2) { p.sendMessage("§eUsage: /" + label + " sell <item> <qty|max|all> | sell hand"); return; }
+        String key;
         int want;
+        String echoTail;
         if (args[1].equalsIgnoreCase("hand")) {
             ItemStack hand = p.getInventory().getItemInMainHand();
             if (hand == null || hand.getType() == Material.AIR) { p.sendMessage("§cYour hand is empty."); return; }
-            mat = hand.getType();
+            // The item's identity is its registry key — a vanilla material bridges
+            // to the canonical name; a modded material keeps its namespaced key (§51.7);
+            // a variant-carrying item trades as its variant token (§M20).
+            key = VariantItems.keyOfItem(hand);
             want = hand.getAmount();
+            echoTail = "hand";
         } else {
-            if (args.length < 3) { p.sendMessage("§eUsage: /" + label + " sell <item> <qty> | sell hand"); return; }
-            mat = Material.matchMaterial(ItemKeys.keyOf(args[1]));
-            if (mat == null) { p.sendMessage("§cUnknown item: " + args[1]); return; }
-            want = parseQty(args[2]);
+            if (args.length < 3) { p.sendMessage("§eUsage: /" + label + " sell <item> <qty|max|all> | sell hand"); return; }
+            key = resolveItemKey(args[1]);
+            if (VariantItems.create(key, 1) == null && !ItemKeys.isModdedKey(key)) { p.sendMessage("§cUnknown item: " + args[1]); return; }
+            // §M20 (GAP-23): max/all resolve against the ELIGIBLE held count
+            // through the shared AmountWords parser — the refusal from the
+            // original incident is gone from this door too.
+            want = AmountWords.parse(args[2],
+                    SellInspector.eligibleHeld(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), plugin.sellRules()));
             if (want <= 0) { p.sendMessage("§cQuantity must be a positive number."); return; }
+            echoTail = args[1] + " " + args[2];
         }
-        // The item's identity is its registry key — a vanilla material bridges
-        // to the canonical name; a modded material keeps its namespaced key (§51.7).
-        String key = ItemKeys.keyOf(mat.getKey().toString());
         String gate = service.itemGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
-        int held = 0;
-        for (ItemStack it : p.getInventory().getContents()) if (it != null && it.getType() == mat) held += it.getAmount();
-        var j = service.judgeSell(p.getUniqueId(), key, want, held, plugin.dayIndex());
+        // The valued sell (§M20): stack-by-stack valuation under the sell
+        // rules, the priced judge, consumption in valuation order, payment
+        // at the consumed units' re-valued total — one flow at every door.
+        Double unit = service.sellUnit(key);
+        int rawHeld = VariantItems.countKey(p.getInventory(), key);
+        if (unit == null || rawHeld <= 0) {
+            var j0 = service.judgeSell(p.getUniqueId(), key, want, rawHeld, plugin.dayIndex());
+            if (!j0.ok()) { p.sendMessage("§c" + j0.refusal()); pending.remove(p.getUniqueId()); }
+            return;
+        }
+        var rules = plugin.sellRules();
+        var v = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), unit, rules, want);
+        if (v.eligibleQty() <= 0) {
+            if (v.firstRefusal() != null) p.sendMessage("§c" + v.firstRefusal());
+            else p.sendMessage("§cYou hold no sellable " + key + ".");
+            pending.remove(p.getUniqueId());
+            return;
+        }
+        var j = service.judgeSellPriced(p.getUniqueId(), key, v.eligibleQty(), v.totalValue(), plugin.dayIndex());
         if (!j.ok()) { p.sendMessage("§c" + j.refusal()); pending.remove(p.getUniqueId()); return; }
         if (!confirmArmed(p, "sell", key, j.qty())) {
             p.sendMessage("§eSell " + j.qty() + "× " + key + " for " + fmt(j.total()) + (j.realMoney() ? "" : " backup credit")
-                    + "? Run /" + label + " sell " + (args[1].equalsIgnoreCase("hand") ? "hand" : args[1] + " " + j.qty()) + " again to confirm.");
+                    + "? Run /" + label + " sell " + echoTail + " again to confirm.");
             return;
         }
         pending.remove(p.getUniqueId());
-        if (!consume(p.getInventory(), mat, j.qty())) { p.sendMessage("§cCould not take the items — sale cancelled."); return; }
-        var out = service.executeSellMoney(p.getUniqueId(), p.getName(), key, j.qty(), plugin.dayIndex(), System.currentTimeMillis());
+        var v2 = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), unit, rules, j.qty());
+        if (!SellInspector.consumeValued(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), j.qty(), rules)) {
+            p.sendMessage("§cCould not take the items — sale cancelled.");
+            return;
+        }
+        var out = service.executeSellPriced(p.getUniqueId(), p.getName(), key, j.qty(), v2.totalValue(), plugin.dayIndex(), System.currentTimeMillis());
         if (!out.ok()) {
             // The payment failed after the items were taken — hand them straight back.
-            p.getInventory().addItem(new ItemStack(mat, j.qty()));
+            ItemStack back = VariantItems.create(key, j.qty());
+            if (back != null) p.getInventory().addItem(back);
             p.sendMessage("§c" + out.refusal());
             return;
         }
@@ -397,6 +452,11 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
                 if (key.toUpperCase(Locale.ROOT).startsWith(pre)) out.add(key);
             }
             if (args[0].equalsIgnoreCase("sell") && "hand".startsWith(args[1].toLowerCase(Locale.ROOT))) out.add("hand");
+        } else if (args.length == 3 && args[0].equalsIgnoreCase("buy")) {
+            // §M20 (C-6): the amount words complete at the quantity position.
+            if ("max".startsWith(args[2].toLowerCase(Locale.ROOT))) out.add("max");
+        } else if (args.length == 3 && args[0].equalsIgnoreCase("sell")) {
+            for (String w : List.of("max", "all")) if (w.startsWith(args[2].toLowerCase(Locale.ROOT))) out.add(w);
         }
         return out;
     }

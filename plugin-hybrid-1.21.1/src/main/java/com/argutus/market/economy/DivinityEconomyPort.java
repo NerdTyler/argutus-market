@@ -55,13 +55,17 @@ public final class DivinityEconomyPort implements EconomyPort {
     private final File marketFile;
     private final File configFile;
     private final File enchantFile;
+    private final File potionFile;
+    private final File entityFile;
     private Map<String, LiveEntry> entries = Map.of();
     private Map<String, LiveEntry> enchantEntries = Map.of();
     private long marketMtime = -1;
     private long configMtime = -1;
     private long enchantMtime = -1;
+    private long variantMtime = -1;
     private boolean parsedOnce;
     private boolean enchantParsedOnce;
+    private boolean variantParsedOnce;
     private double buyScale = 1.0;
     private double sellScale = 1.0;
 
@@ -71,6 +75,8 @@ public final class DivinityEconomyPort implements EconomyPort {
         this.marketFile = new File(dir, "materials.yml");
         this.configFile = new File(dir, "config.yml");
         this.enchantFile = new File(dir, "enchants.yml");
+        this.potionFile = new File(dir, "potions.yml");
+        this.entityFile = new File(dir, "entities.yml");
     }
 
     // ------------------------------------------------------------ liveness
@@ -162,14 +168,41 @@ public final class DivinityEconomyPort implements EconomyPort {
     private void refresh() {
         if (!marketFile.isFile()) { entries = Map.of(); marketMtime = -1; return; }
         long mt = marketFile.lastModified();
-        if (mt == marketMtime && parsedOnce) return;
+        if (mt == marketMtime && parsedOnce) { refreshVariants(); return; }
         try {
             Map<String, LiveEntry> parsed = parse(YamlConfiguration.loadConfiguration(marketFile));
             if (!parsed.isEmpty()) {
                 entries = parsed;
                 marketMtime = mt;
                 parsedOnce = true;
+                variantMtime = -1; // the variant fold rides the materials table: a fresh base re-folds
             }
+        } catch (RuntimeException tornRead) {
+            // Divinity mid-save: keep the last good table; the next pass re-reads.
+        }
+        refreshVariants();
+    }
+
+    /**
+     * The variant fold (§M20): Divinity's potions.yml and
+     * entities.yml price variant TOKENS (AWKWARD_POTION,
+     * BOGGED_SPAWNER…) that the materials table never carries.
+     * They fold into the live table under their token keys —
+     * the same tolerant parse, ALLOWED=false excluded — so
+     * snapshots and live quotes see them exactly as Divinity
+     * prices them. Re-read when either file's mtime moves.
+     */
+    private void refreshVariants() {
+        long mt = Math.max(potionFile.isFile() ? potionFile.lastModified() : -1,
+                entityFile.isFile() ? entityFile.lastModified() : -1);
+        if (mt == variantMtime && variantParsedOnce) return;
+        try {
+            Map<String, LiveEntry> folded = new LinkedHashMap<>(entries);
+            if (potionFile.isFile()) parse(YamlConfiguration.loadConfiguration(potionFile)).forEach(folded::putIfAbsent);
+            if (entityFile.isFile()) parse(YamlConfiguration.loadConfiguration(entityFile)).forEach(folded::putIfAbsent);
+            entries = folded;
+            variantMtime = mt;
+            variantParsedOnce = true;
         } catch (RuntimeException tornRead) {
             // Divinity mid-save: keep the last good table; the next pass re-reads.
         }

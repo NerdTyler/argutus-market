@@ -384,7 +384,15 @@ public final class MarketService {
         Map<UUID, Double> balances;
         boolean balancesRead;
         try {
-            materials = source.materials();
+            materials = new LinkedHashMap<>(source.materials());
+            // §M20: Divinity's variant tables fold into the same
+            // snapshot — potion tokens (AWKWARD_POTION…) and
+            // spawner tokens (BOGGED_SPAWNER…) are book keys in
+            // their own right, priced exactly as Divinity priced
+            // them; the materials table never carries their keys,
+            // so the fold cannot collide.
+            source.potions().forEach(materials::putIfAbsent);
+            source.entities().forEach(materials::putIfAbsent);
             enchants = source.enchants();
             balances = source.balances();
             balancesRead = source.balancesReadable();
@@ -459,6 +467,7 @@ public final class MarketService {
 
     /** The per-item refusal when this item class may not trade right now, or null when it may. */
     public String itemGateError(String key) {
+        if (store.isBanned(key)) return "§c" + key + " is banned from the market by an admin — it does not trade.";
         boolean modded = ItemKeys.isModdedKey(key);
         if (BackupMarketMath.accessOpen(state == State.MIRRORING, modded)) return null;
         return "§eDivinityEconomy is live — §f" + key + "§e trades at §f/backupmarket§e (Divinity's own). This market takes modded items (which Divinity never prices) at any time.";
@@ -479,8 +488,9 @@ public final class MarketService {
         return PriceMath.selectReference(live, store.mimicPrice(key), store.referencePrice(key));
     }
 
-    /** The book quote player trades execute at (NPCs §51: trades price off the shadow book, scales applied). In follow mode (§M11) the quote is the mimic curve on the federation's combined demand pool, bounded. */
+    /** The book quote player trades execute at (NPCs §51: trades price off the shadow book, scales applied). In follow mode (§M11) the quote is the mimic curve on the federation's combined demand pool, bounded. A banned key (§M20) has no quote at all — Divinity's ALLOWED=false removes the item from its market the same way. */
     public Double bookQuote(String key) {
+        if (store.isBanned(key)) return null;
         Double local = store.mimicPrice(key);
         if (local == null || trendSource == null) return local;
         double remoteNet = trendSource.netRemoteVolume(key);
@@ -599,17 +609,47 @@ public final class MarketService {
     }
 
     /**
-     * Execute a sell's money + book side for exactly {@code qty}
-     * units — the caller consumes the items first and hands them
-     * straight back when this returns a refusal (the NPCs order).
+     * Judge a sell whose units carry INDIVIDUAL prices (§M20 —
+     * the damage-scaled / variant-valued path): the caller has
+     * valued exactly {@code qty} held units at {@code total}
+     * in all (per-unit durability fractions already applied),
+     * and this judge applies the same fences as judgeSell —
+     * the trading gate, the book quote, the per-trade cap, and
+     * the daily sell cap, which slices proportionally at the
+     * caller's average unit value. The judgement's total is
+     * the quote the confirm shows; the execute re-values the
+     * exact units consumed and credits THAT total, so the
+     * money that lands is always the consumed items' value.
      */
-    public TradeOutcome executeSellMoney(UUID player, String playerName, String key, int qty, long day, long nowMillis) {
+    public Judgement judgeSellPriced(UUID player, String key, int qty, double total, long day) {
+        String gate = tradingRefusal();
+        if (gate != null) return Judgement.refuse(gate);
+        Double quote = bookQuote(key);
+        if (quote == null) return Judgement.refuse(key + " is not traded here (no snapshot entry, no reference basis).");
+        if (qty <= 0) return Judgement.refuse("You hold no " + key + ".");
+        qty = Math.min(qty, settings.maxQty());
+        double avg = total / qty;
+        if (avg <= 0) return Judgement.refuse("Those are too damaged to sell — the market pays nothing for them.");
+        double headroom = BackupMarketMath.sellCreditHeadroom(store.soldToday(player, day), settings.dailySellCap());
+        int capped = BackupMarketMath.sellQtyUnderCap(qty, avg, headroom);
+        if (capped <= 0) return Judgement.refuse("Daily sell cap reached (" + fmt(settings.dailySellCap()) + " credit/day). Try again tomorrow.");
+        return new Judgement(true, null, capped, avg, capped * avg, realMoneyLeg());
+    }
+
+    /**
+     * Execute a priced sell's money + book side for exactly
+     * {@code qty} units valued at {@code total} in all — the
+     * caller consumes the items first and hands them straight
+     * back when this returns a refusal (the NPCs order).
+     */
+    public TradeOutcome executeSellPriced(UUID player, String playerName, String key, int qty, double total, long day, long nowMillis) {
         String gate = tradingRefusal();
         if (gate != null) return TradeOutcome.refuse(gate);
         Double quote = bookQuote(key);
         if (quote == null) return TradeOutcome.refuse(key + " is not traded here.");
-        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
-        double credit = qty * unit;
+        if (qty <= 0 || total < 0) return TradeOutcome.refuse("Nothing to sell.");
+        double credit = total;
+        double unit = qty > 0 ? credit / qty : 0;
         boolean real = realMoneyLeg();
         if (real) {
             if (!economy.deposit(player, credit)) {
@@ -633,6 +673,22 @@ public final class MarketService {
                 "balance-after", EventData.num(balanceAfter),
                 "sold-day", String.valueOf(day), "sold-today-after", EventData.num(store.soldToday(player, day))), nowMillis);
         return new TradeOutcome(true, null, qty, unit, credit, balanceAfter, real);
+    }
+
+    /**
+     * Execute a flat sell's money + book side for exactly
+     * {@code qty} units at the book's flat sell unit — the
+     * priced core (§M20) with the total derived from the
+     * quote, so flat and valued sells share one money path,
+     * one trade log shape, one event shape.
+     */
+    public TradeOutcome executeSellMoney(UUID player, String playerName, String key, int qty, long day, long nowMillis) {
+        String gate = tradingRefusal();
+        if (gate != null) return TradeOutcome.refuse(gate);
+        Double quote = bookQuote(key);
+        if (quote == null) return TradeOutcome.refuse(key + " is not traded here.");
+        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
+        return executeSellPriced(player, playerName, key, qty, qty * unit, day, nowMillis);
     }
 
     // ------------------------------------------------------------ mirroring passes
@@ -850,6 +906,25 @@ public final class MarketService {
         emit(MarketEvent.STOCK_SET, data("item", key, "qty", EventData.num(store.shadowQty(key))), nowMillis);
     }
 
+    /** /banitem + /banenchant (§M20): Divinity's ALLOWED toggle as an operator act — a banned key keeps its book line but has no quote and does not trade, until unbanned. A committed (event-logged) act, like every admin book act. */
+    public void adminSetBanned(String key, boolean banned, long nowMillis) {
+        store.setBanned(key, banned);
+        store.save();
+        emit(MarketEvent.BAN_SET, data("item", key, "banned", banned ? "1" : "0"), nowMillis);
+    }
+
+    /** Whether one key is admin-banned (§M20). */
+    public boolean banned(String key) { return store.isBanned(key); }
+
+    /** The per-trade quantity cap (backup-market.max-qty) — the buy-max resolutions (§M20) bound themselves by it, as every judge does. */
+    public int maxQtyPerTrade() { return settings.maxQty(); }
+
+    /** /save (§M20): flush the books to disk on an admin's order (the store also saves on every act; this is the explicit Divinity-shaped door). */
+    public void saveBook() { store.save(); }
+
+    /** /reload (§M20): re-read the book from disk — the other instance's (or an operator's) writes become this instance's truth. */
+    public void reloadBook() { store.load(); }
+
     // ------------------------------------------------------------ the XP market (§M12)
 
     /** The reserved synthetic key experience trades under — internal, never an item, never in item surfaces. */
@@ -1034,6 +1109,7 @@ public final class MarketService {
 
     /** The per-enchant refusal while Divinity's own desk holds the trade, or null when this desk may trade. */
     public String enchantGateError(String key) {
+        if (store.isBanned(key)) return "§c" + key + " is banned from the market by an admin — it does not trade.";
         if (enchantTradeableNow()) return null;
         return "§eDivinityEconomy is live — §f" + key + "§e trades at §f/ebuy§e (Divinity's own enchant desk). This market's enchant desk opens when Divinity is down, or in forever mode.";
     }
