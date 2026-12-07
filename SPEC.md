@@ -771,3 +771,52 @@ only this market registers then). A foreign economy that
 registers later, at enable, at a higher service priority
 can still displace this one — the same exposure 0.3.0 had;
 the BLOCKED posture governs what is visible at load.
+
+## §M19 Sell-amount keywords (0.3.2)
+
+The gap (live, 2026-12-06): a player ran
+`/sell COBBLESTONE max` and was refused — "Amount must be
+a positive number." DivinityEconomy accepted `max` (and
+`all`) as a sell amount, meaning everything the seller
+holds; the §M5 parity port parsed amounts as bare integers
+only and never implemented the words.
+
+**The rule.** On the SELL side only, the amount argument
+of the parity doors accepts `max` or `all` (any case),
+resolved at judge time against what the seller actually
+holds, through the one shared pure parser
+(`logic/AmountWords`):
+
+- `/sell <item> max|all` — the total held of that material
+  (the same inventory count the sell judge already takes).
+- `/handsell max|all` — the total held of the hand
+  material.
+- `/esell <enchant> max|all` — the levels of that enchant
+  the held item carries (the enchant desk's amount is a
+  count against a held quantity, so the word applies the
+  same way).
+- `/xpsell max|all` — the player's total XP points (the
+  same total the XP judge already reads).
+
+A keyword against an empty hand resolves to 0 and meets
+the doors' existing qty <= 0 refusal — never a sale of
+nothing. Numbers pass through untouched (the judges keep
+their own clamps and refusals), and garbage is still
+invalid. The two-step confirm is unchanged and keys on
+the JUDGED quantity, as always; the confirm echo repeats
+the typed word, so re-running a keyword command after the
+held count changed re-judges against the new count and
+re-arms rather than confirming a stale quantity.
+
+**The buy side is deliberately untouched.** `/buy`,
+`/handbuy`, `/ebuy`, and `/xpbuy` stay numeric-only: what
+"buy max" would mean — capped by balance, by book stock,
+or by both — is the owner's ruling to make, not this
+port's. A buy command given `max` keeps today's
+not-a-positive-number refusal.
+
+Honest seam: the market's own legacy door,
+`/backupmarket sell <item> <qty>`, still parses a bare
+quantity and refuses the words the same way. It is not a
+Divinity name and was outside this fix's scope; the words
+reach it only on a follow-up call.
