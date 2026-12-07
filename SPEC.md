@@ -1075,3 +1075,105 @@ unchanged. Entries land in the shared book: on the vanilla
 server the new keys are inert (the items cannot be held
 there) — the accepted shape, per Tyler's "for that server"
 framing.
+
+## §M22 The daily sell cap's scope (0.4.2)
+
+The §51 daily sell cap (`backup-market.daily-sell-cap`,
+400) exists for exactly one purpose: in OUTAGE, sales settle
+in backup credit — IOUs the market prints against a Divinity
+return that hasn't happened — and the cap bounds how much of
+that IOU one player can earn per day. It was written as a
+brake on outage credit, and its config comment always said
+so ("max ledger credit one player can earn selling into the
+backup per day").
+
+Through 0.4.1 the cap LEAKED out of that scope. Every sell
+judge applied the headroom check regardless of the money
+leg, and every sell execute fed the sold-today counter
+regardless of the money leg — so in standalone/PROMOTED
+(real money) a player's ordinary selling filled the counter
+and then sliced and finally refused their real-money sales
+at 400/day. DivinityEconomy, the parity target, has no daily
+sell cap at all. Hit live 2026-12-07: Tyler ran a /sellall
+in standalone, then /sell refused with "Daily sell cap
+reached (400 credit/day)."
+
+The rule from 0.4.2, held in ONE place so the sites cannot
+drift again: `MarketService.dailySellCapHeadroom` is the
+only road to the cap. It returns the §51 headroom for a
+backup-credit sale (state OUTAGE) and unbounded headroom
+for a real-money sale (every other state). All four sell
+judges consult it — items (`judgeSell`), individually
+priced items (`judgeSellPriced`), XP (`judgeXpSell`, whose
+all-or-nothing refusal shape is unchanged), and enchants
+(`judgeEnchantSell`). The three sell executes feed the
+sold-today counter ONLY on the backup-credit leg
+(`if (!real) store.addSoldToday(...)`), so a real-money
+/sellall leaves the outage brake fully unspent — a sister
+instance entering OUTAGE reads a counter the real-money day
+never touched (the counter replays from the events'
+sold-today-after exactly as before, and real-money events
+now record the unchanged value).
+
+Nothing else moved: the cap value is still 400, the slicing
+and refusal behaviour for backup-credit sales is
+byte-identical (same messages, including the XP
+all-or-nothing wording), and no other limit (per-trade
+maxQty, federation influence caps, anything in other
+plugins) was touched.
+
+## §M22b Bare-path item resolution (0.4.2, second half)
+
+Tyler's second order of 2026-12-07: "Make it so you don't
+need to put the prefix name, but you can if you want."
+Modded items live under namespaced registry keys
+(`modid:item_path`), and every door matched only the FULL
+key — trading a modded item meant typing its namespace.
+Item arguments now resolve through `logic/ItemResolve`,
+in this precedence (the doors' law):
+
+  1. the canonical full key (ItemKeys.keyOf, when it names
+     something real — a material, a variant token, a priced
+     book line, a modded key);
+  2. Divinity's alias table (§M20 GAP-21) — a CURATED
+     mapping, chosen by Divinity or the operator for that
+     exact spelling;
+  3. the bare path: the book's keys whose path segment
+     (after the colon) equals the typed token.
+
+The alias table outranks the bare path deliberately: a
+curated mapping is an explicit statement about a spelling,
+while a bare path is a guess from the registry — a mod
+registering `somemod:totem` must not hijack the alias
+`totem` → TOTEM_OF_UNDYING. The match is case-insensitive,
+with spaces and underscores as equivalent separators (the
+Divinity alias grammar is spaceless, registry paths are
+underscored; the player shouldn't need to know which).
+Exactly one candidate resolves. More than one is AMBIGUOUS:
+the door refuses, naming the candidate full keys ("gear
+is ambiguous — did you mean neomod:gear or
+othermod:gear? Type the full name.") — never a silent
+pick. In /sellall an ambiguous token in either list stops
+the whole sale (in an exclusion list a silent miss would
+fail to protect the item — GAP-7's lesson, one level up).
+Zero candidates is today's unknown-item refusal,
+unchanged. Vanilla keys carry no colon — their path is
+the whole name and step 1 claims every real one — so
+vanilla behaviour is identical. The bare-path candidate
+set is the book's tradeable keys minus the XP and enchant
+keys, which belong to other desks.
+
+The doors: /buy, /sell, /value, /information, /setvalue,
+/setstock, /banitem, the /sellall lists, and the legacy
+/backupmarket price|buy|sell — all through the one seam.
+Tab completion (both command classes) suggests a key when
+the typed prefix matches the full key OR its path segment;
+the suggestion inserted is always the FULL key, so the
+executed command is unambiguous, and no key is suggested
+twice. /search needed no change: its needle is a substring
+filter over full keys, which already subsumes path
+matching ("gear" is a substring of "neomod:gear"). The
+GUI hub parses no typed item names (it renders the book
+as a grid), and the %de_*% placeholder resolver is an
+operator-config surface, not a player door — both
+deliberately untouched.

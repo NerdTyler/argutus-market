@@ -5,6 +5,7 @@ import com.argutus.market.logic.AmountWords;
 import com.argutus.market.logic.HelpIndex;
 import com.argutus.market.logic.ItemAliases;
 import com.argutus.market.logic.ItemKeys;
+import com.argutus.market.logic.ItemResolve;
 import com.argutus.market.logic.SearchOrder;
 import com.argutus.market.logic.SellAllList;
 import com.argutus.market.logic.XpMath;
@@ -232,7 +233,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
 
     private void buy(Player p, String[] args, String label) {
         if (args.length < 1) { p.sendMessage("§eUsage: /" + label + " <material> [amount|max]"); return; }
-        String key = resolveItemKey(args[0]);
+        String key = keyOrRefuse(p, args[0]);
+        if (key == null) return;
         // §M20 (GAP-1/GAP-2): a missing amount defaults to 1, Divinity's way;
         // max fills the free inventory space for the item (its getAvailableSpace
         // semantic), then the judge's stock/balance/cap fences apply as always.
@@ -248,7 +250,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
 
     private void sell(Player p, String[] args, String label) {
         if (args.length < 1) { p.sendMessage("§eUsage: /" + label + " <material> [amount|max|all]"); return; }
-        String key = resolveItemKey(args[0]);
+        String key = keyOrRefuse(p, args[0]);
+        if (key == null) return;
         if (VariantItems.create(key, 1) == null && !ItemKeys.isModdedKey(key)) { p.sendMessage("§cUnknown item: " + args[0]); return; }
         // §M20 (GAP-1): a missing amount defaults to 1. §M19: max/all resolve
         // against the held count — since 0.4.0 the ELIGIBLE held count (the
@@ -361,6 +364,12 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
 
     private void sellall(Player p, String[] args, String label) {
         if (!service.tradingEnabled()) { p.sendMessage("§c" + MarketService.TRADING_OFF_REFUSAL); return; }
+        // §M22: an AMBIGUOUS name in either list stops the sale cold,
+        // naming the candidates — a bare path is never silently picked,
+        // and in an exclusion list a silent miss would fail to protect
+        // the item (GAP-7's lesson, one level up).
+        String ambiguous = firstAmbiguousToken(args);
+        if (ambiguous != null) { p.sendMessage("§c" + ambiguous); return; }
         // §M20 (GAP-7): the comma grammar — one list argument, a leading !
         // excludes the WHOLE list — parsed by logic/SellAllList, so
         // /sellall !dirt,stone protects dirt and stone. The space form and
@@ -441,7 +450,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
             key = ItemKeys.keyOf(it.getType().getKey().toString());
         } else {
             if (args.length < 1) { p.sendMessage("§eUsage: /information <material>"); return; }
-            key = resolveItemKey(args[0]);
+            key = keyOrRefuse(p, args[0]);
+            if (key == null) return;
         }
         String gate = service.itemGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
@@ -464,7 +474,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
             else amount = parseInt(args[0], -1);
         } else {
             if (args.length < 1) { p.sendMessage("§eUsage: /value <material> [amount]"); return; }
-            key = resolveItemKey(args[0]);
+            key = keyOrRefuse(p, args[0]);
+            if (key == null) return;
             // §M20 (GAP-4): a missing amount defaults to 1.
             amount = args.length < 2 ? 1 : parseInt(args[1], -1);
         }
@@ -842,7 +853,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         switch (name) {
             case "setvalue" -> {
                 if (args.length < 2) { sender.sendMessage("§eUsage: /setvalue <item> <price> (0 clears an override)"); return true; }
-                String key = resolveItemKey(args[0]);
+                String key = keyOrRefuse(sender, args[0]);
+                if (key == null) return true;
                 double price = parseDouble(args[1], -1);
                 if (price < 0) { sender.sendMessage("§cPrice must be a number (0 clears)."); return true; }
                 service.adminSetValue(key, price, System.currentTimeMillis());
@@ -853,7 +865,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
             }
             case "setstock" -> {
                 if (args.length < 2) { sender.sendMessage("§eUsage: /setstock <item> <qty>"); return true; }
-                String key = resolveItemKey(args[0]);
+                String key = keyOrRefuse(sender, args[0]);
+                if (key == null) return true;
                 int qty = parseInt(args[1], -1);
                 if (qty < 0) { sender.sendMessage("§cQuantity must be 0 or more."); return true; }
                 service.adminSetStock(key, qty, System.currentTimeMillis());
@@ -886,7 +899,13 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
                 // §M20 (GAP-11): Divinity's ALLOWED toggle. Two-step for
                 // players (the house law); console executes directly.
                 if (args.length < 2) { sender.sendMessage("§eUsage: /" + name + " <" + (name.equals("banitem") ? "item" : "enchant") + "> <true|false>"); return true; }
-                String key = name.equals("banitem") ? resolveItemKey(args[0]) : MarketService.enchantKeyOf(args[0]);
+                String key;
+                if (name.equals("banitem")) {
+                    key = keyOrRefuse(sender, args[0]);
+                    if (key == null) return true;
+                } else {
+                    key = MarketService.enchantKeyOf(args[0]);
+                }
                 Boolean banned = parseBool(args[1]);
                 if (banned == null) { sender.sendMessage("§cBan status must be true or false."); return true; }
                 if (sender instanceof Player sp) {
@@ -992,18 +1011,64 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
     }
 
     /**
-     * Resolve a typed item argument to its book key (§M20 —
-     * GAP-21): the canonical key first (ItemKeys.keyOf, when it
+     * Resolve a typed item argument (§M20 — GAP-21; §M22):
+     * the canonical full key first (ItemKeys.keyOf, when it
      * names something real — a material, a variant token this
      * platform can make, a priced book line, a modded key),
-     * Divinity's alias table second. An alias never shadows a
-     * canonical name.
+     * Divinity's alias table second, the BARE PATH last
+     * (logic/ItemResolve): a modded item answers to its path
+     * alone — "gear" finds "neomod:gear" — and an ambiguous
+     * path refuses, naming the candidates, never a silent
+     * pick. An alias never shadows a canonical name, and a
+     * bare path never shadows an alias.
      */
-    String resolveItemKey(String arg) {
+    ItemResolve.Resolution resolveItem(String arg) {
         String key = ItemKeys.keyOf(arg);
-        if (isKnownKey(key)) return key;
-        String aliased = aliases.resolveItemKey(arg);
-        return aliased != null ? aliased : key;
+        boolean known = isKnownKey(key);
+        String aliased = known ? null : aliases.resolveItemKey(arg);
+        return ItemResolve.resolve(arg, key, known, aliased, itemCandidateKeys());
+    }
+
+    /** The bare-path candidate set: the book's keys, minus the XP and enchant keys (other desks' items, never this door's). */
+    private List<String> itemCandidateKeys() {
+        List<String> out = new ArrayList<>();
+        for (String key : service.store().tradeableKeys()) {
+            if (MarketService.isXpKey(key) || MarketService.isEnchantKey(key)) continue;
+            out.add(key);
+        }
+        return out;
+    }
+
+    String resolveItemKey(String arg) {
+        var r = resolveItem(arg);
+        return r.resolved() ? r.key() : ItemKeys.keyOf(arg);
+    }
+
+    /** A door's key: the resolved key, or null after sending the ambiguity refusal. An unknown token keeps today's shape (the keyOf form, refused downstream as before). */
+    private String keyOrRefuse(CommandSender sender, String arg) {
+        var r = resolveItem(arg);
+        if (r.ambiguous()) {
+            sender.sendMessage("§c" + ItemResolve.ambiguityText(arg, r.candidates()));
+            return null;
+        }
+        return r.resolved() ? r.key() : ItemKeys.keyOf(arg);
+    }
+
+    /** The first ambiguous token's refusal text in a /sellall list (SellAllList's tokenisation: comma parts, one leading ! per argument), or null when every name resolves or is plainly unknown. */
+    private String firstAmbiguousToken(String[] args) {
+        if (args == null) return null;
+        for (String arg : args) {
+            if (arg == null) continue;
+            String a = arg.trim();
+            if (a.startsWith("!")) a = a.substring(1);
+            for (String part : a.split(",")) {
+                String name = part.trim();
+                if (name.isEmpty()) continue;
+                var r = resolveItem(name);
+                if (r.ambiguous()) return ItemResolve.ambiguityText(name, r.candidates());
+            }
+        }
+        return null;
     }
 
     private boolean isKnownKey(String key) {
@@ -1039,20 +1104,19 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
             switch (name) {
                 case "buy", "sell", "value", "information", "setvalue", "setstock", "banitem" -> {
                     boolean mirroring = service.state() == MarketService.State.MIRRORING;
-                    String pre = args[0].toUpperCase(Locale.ROOT);
                     for (String key : service.store().tradeableKeys()) {
                         if (MarketService.isXpKey(key)) continue;
                         if (MarketService.isEnchantKey(key)) continue;
                         if (mirroring && !ItemKeys.isModdedKey(key) && name.equals("buy")) continue;
-                        if (key.toUpperCase(Locale.ROOT).startsWith(pre)) out.add(key);
+                        // §M22: a prefix of the full key OR of its bare path completes; the FULL key is what's inserted.
+                        if (ItemResolve.completes(args[0], key)) out.add(key);
                     }
                 }
                 case "sellall" -> {
-                    String pre = args[0].toUpperCase(Locale.ROOT);
                     for (String key : service.store().tradeableKeys()) {
                         if (MarketService.isXpKey(key)) continue;
                         if (MarketService.isEnchantKey(key)) continue;
-                        if (key.toUpperCase(Locale.ROOT).startsWith(pre)) { out.add(key); out.add("!" + key); }
+                        if (ItemResolve.completes(args[0], key)) { out.add(key); out.add("!" + key); }
                     }
                 }
                 case "ebuy", "esell", "evalue", "einfo", "esetvalue", "esetstock", "banenchant" -> {
@@ -1072,7 +1136,7 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
                     for (String key : service.store().tradeableKeys()) {
                         if (MarketService.isXpKey(key)) continue;
                         if (MarketService.isEnchantKey(key)) continue;
-                        if (key.toUpperCase(Locale.ROOT).startsWith(args[0].toUpperCase(Locale.ROOT))) out.add(key);
+                        if (ItemResolve.completes(args[0], key)) out.add(key);
                     }
                 }
                 // §M20 (C-6): the amount words complete at amount positions —

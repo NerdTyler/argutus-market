@@ -482,6 +482,24 @@ public final class MarketService {
         return state != State.OUTAGE;
     }
 
+    /**
+     * §M22: the daily sell cap's remaining headroom for one
+     * player — the ONE rule every sell judge consults, so the
+     * sites cannot drift. The cap is the §51 OUTAGE brake: it
+     * bounds the backup-credit (IOU) a player can earn selling
+     * into the backup per day. A sale that settles in real money
+     * (every state but OUTAGE) is outside its scope entirely —
+     * unbounded headroom here, and the executes never feed the
+     * sold-today counter for real-money sales, so a real-money
+     * /sellall cannot burn the outage brake (the 2026-12-07
+     * live incident: a standalone /sellall filled the counter
+     * and the next /sell refused at "Daily sell cap reached").
+     */
+    private double dailySellCapHeadroom(UUID player, long day) {
+        return realMoneyLeg() ? Double.POSITIVE_INFINITY
+                : BackupMarketMath.sellCreditHeadroom(store.soldToday(player, day), settings.dailySellCap());
+    }
+
     /** The §50 resolution for one item: live Divinity price (while mirroring) → snapshot shadow → reference quote → null (the caller's flat basis is the last resort). */
     public Double quote(String key) {
         Double live = state == State.MIRRORING ? economy.livePrice(key) : null;
@@ -602,8 +620,7 @@ public final class MarketService {
         int qty = Math.min(Math.min(wantQty, heldQty), settings.maxQty());
         if (qty <= 0) return Judgement.refuse("You hold no " + key + ".");
         double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
-        double headroom = BackupMarketMath.sellCreditHeadroom(store.soldToday(player, day), settings.dailySellCap());
-        qty = BackupMarketMath.sellQtyUnderCap(qty, unit, headroom);
+        qty = BackupMarketMath.sellQtyUnderCap(qty, unit, dailySellCapHeadroom(player, day));
         if (qty <= 0) return Judgement.refuse("Daily sell cap reached (" + fmt(settings.dailySellCap()) + " credit/day). Try again tomorrow.");
         return new Judgement(true, null, qty, unit, qty * unit, realMoneyLeg());
     }
@@ -615,7 +632,8 @@ public final class MarketService {
      * in all (per-unit durability fractions already applied),
      * and this judge applies the same fences as judgeSell —
      * the trading gate, the book quote, the per-trade cap, and
-     * the daily sell cap, which slices proportionally at the
+     * the daily sell cap (backup-credit sales only, §M22),
+     * which slices proportionally at the
      * caller's average unit value. The judgement's total is
      * the quote the confirm shows; the execute re-values the
      * exact units consumed and credits THAT total, so the
@@ -630,8 +648,7 @@ public final class MarketService {
         qty = Math.min(qty, settings.maxQty());
         double avg = total / qty;
         if (avg <= 0) return Judgement.refuse("Those are too damaged to sell — the market pays nothing for them.");
-        double headroom = BackupMarketMath.sellCreditHeadroom(store.soldToday(player, day), settings.dailySellCap());
-        int capped = BackupMarketMath.sellQtyUnderCap(qty, avg, headroom);
+        int capped = BackupMarketMath.sellQtyUnderCap(qty, avg, dailySellCapHeadroom(player, day));
         if (capped <= 0) return Judgement.refuse("Daily sell cap reached (" + fmt(settings.dailySellCap()) + " credit/day). Try again tomorrow.");
         return new Judgement(true, null, capped, avg, capped * avg, realMoneyLeg());
     }
@@ -658,7 +675,7 @@ public final class MarketService {
         } else {
             store.ledgerCredit(player, credit);
         }
-        store.addSoldToday(player, day, credit);
+        if (!real) store.addSoldToday(player, day, credit); // §M22: only backup-credit earnings feed the daily cap counter
         store.shadowExport(key, qty);
         recordTrend(key, qty, false);
         double balanceAfter = real ? economy.balance(player) : store.ledgerBalance(player);
@@ -1038,7 +1055,7 @@ public final class MarketService {
         return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney());
     }
 
-    /** Judge an XP sell: the player's own points are the stock; the daily cap refuses rather than slices (§M12 total refusals). */
+    /** Judge an XP sell: the player's own points are the stock; the daily cap (backup-credit sales only, §M22) refuses rather than slices (§M12 total refusals). */
     public Judgement judgeXpSell(UUID player, int points, int playerXpPoints, long day) {
         String gate = tradingRefusal();
         if (gate != null) return Judgement.refuse(gate);
@@ -1049,10 +1066,8 @@ public final class MarketService {
         if (playerXpPoints < points) return Judgement.refuse("You hold " + playerXpPoints + " XP — not enough to sell " + points + ".");
         double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
         double credit = points * unit;
-        if (!realMoneyLeg()) {
-            double headroom = BackupMarketMath.sellCreditHeadroom(store.soldToday(player, day), settings.dailySellCap());
-            if (credit > headroom + 1e-9) return Judgement.refuse("That sale would pass the daily sell cap (" + fmt(settings.dailySellCap()) + " credit/day) — XP sales are all-or-nothing.");
-        }
+        double headroom = dailySellCapHeadroom(player, day);
+        if (credit > headroom + 1e-9) return Judgement.refuse("That sale would pass the daily sell cap (" + fmt(settings.dailySellCap()) + " credit/day) — XP sales are all-or-nothing.");
         return new Judgement(true, null, points, unit, credit, realMoneyLeg());
     }
 
@@ -1070,7 +1085,7 @@ public final class MarketService {
         } else {
             store.ledgerCredit(player, credit);
         }
-        store.addSoldToday(player, day, credit);
+        if (!real) store.addSoldToday(player, day, credit); // §M22: only backup-credit earnings feed the daily cap counter
         store.shadowExport(XP_KEY, points);
         recordTrend(XP_KEY, points, false);
         double balanceAfter = real ? economy.balance(player) : store.ledgerBalance(player);
@@ -1117,7 +1132,8 @@ public final class MarketService {
      * where a partial trade would lie: insufficient funds, the
      * enchant not on the item (or fewer levels than asked), and
      * levels that would pass the item's max. The daily sell cap
-     * slices, exactly as item sells slice.
+     * (backup-credit sales only, §M22) slices, exactly as item
+     * sells slice.
      */
     public static final String ENCHANT_PREFIX = "enchant:";
 
@@ -1227,7 +1243,7 @@ public final class MarketService {
         return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney());
     }
 
-    /** Judge an enchant sell: strip {@code levels} from a held item carrying {@code heldLevel}. The daily cap slices, as item sells do; the not-on-item classes refuse totally. */
+    /** Judge an enchant sell: strip {@code levels} from a held item carrying {@code heldLevel}. The daily cap (backup-credit sales only, §M22) slices, as item sells do; the not-on-item classes refuse totally. */
     public Judgement judgeEnchantSell(UUID player, String key, int levels, int heldLevel, long day) {
         String gate = tradingRefusal();
         if (gate != null) return Judgement.refuse(gate);
@@ -1241,8 +1257,7 @@ public final class MarketService {
         }
         int qty = Math.min(levels, settings.maxQty());
         double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
-        double headroom = BackupMarketMath.sellCreditHeadroom(store.soldToday(player, day), settings.dailySellCap());
-        qty = BackupMarketMath.sellQtyUnderCap(qty, unit, headroom);
+        qty = BackupMarketMath.sellQtyUnderCap(qty, unit, dailySellCapHeadroom(player, day));
         if (qty <= 0) return Judgement.refuse("Daily sell cap reached (" + fmt(settings.dailySellCap()) + " credit/day). Try again tomorrow.");
         return new Judgement(true, null, qty, unit, qty * unit, realMoneyLeg());
     }
@@ -1263,7 +1278,7 @@ public final class MarketService {
         } else {
             store.ledgerCredit(player, credit);
         }
-        store.addSoldToday(player, day, credit);
+        if (!real) store.addSoldToday(player, day, credit); // §M22: only backup-credit earnings feed the daily cap counter
         store.shadowExport(key, levels);
         recordTrend(key, levels, false);
         double balanceAfter = real ? economy.balance(player) : store.ledgerBalance(player);
