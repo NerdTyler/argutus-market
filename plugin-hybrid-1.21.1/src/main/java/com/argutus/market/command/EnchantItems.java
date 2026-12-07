@@ -27,12 +27,35 @@ public final class EnchantItems {
     private EnchantItems() {}
 
     /**
+     * Divinity's enchant shorthand table (§M20 — GAP-21):
+     * lower-case typed alias → registry name. The host installs
+     * it at enable (Divinity's live enchantAliases.yml when
+     * present, else the bundled copy); resolve() consults it
+     * after the direct name fails, so {@code effic} and
+     * {@code aquaaffin} resolve as Divinity resolved them.
+     */
+    private static volatile Map<String, String> aliasTable = Map.of();
+
+    public static void setAliasTable(Map<String, String> aliases) {
+        aliasTable = aliases == null ? Map.of() : Map.copyOf(aliases);
+    }
+
+    /**
      * Resolve any enchant reference — a bare name ("sharpness"),
      * a namespaced key ("minecraft:sharpness", "somemod:rage"),
-     * or a book key ("enchant:sharpness") — to the platform's
-     * enchantment, or null when this server has no such enchant.
+     * a book key ("enchant:sharpness"), or a Divinity shorthand
+     * alias ("effic") — to the platform's enchantment, or null
+     * when this server has no such enchant.
      */
     public static Enchantment resolve(String ref) {
+        Enchantment direct = resolveDirect(ref);
+        if (direct != null) return direct;
+        if (ref == null) return null;
+        String aliased = aliasTable.get(ref.trim().toLowerCase(Locale.ROOT));
+        return aliased == null ? null : resolveDirect(aliased);
+    }
+
+    private static Enchantment resolveDirect(String ref) {
         if (ref == null) return null;
         String t = ref.trim().toLowerCase(Locale.ROOT);
         if (t.startsWith(MarketService.ENCHANT_PREFIX)) t = t.substring(MarketService.ENCHANT_PREFIX.length());
@@ -40,6 +63,13 @@ public final class EnchantItems {
         NamespacedKey key = t.contains(":") ? NamespacedKey.fromString(t) : NamespacedKey.minecraft(t);
         if (key == null) return null;
         return RegistryAccess.registryAccess().getRegistry(RegistryKey.ENCHANTMENT).get(key);
+    }
+
+    /** Whether an item's meta carries any enchantment at all (stored enchants for books) — the material-sell refusal check (§M20). */
+    public static boolean hasAnyEnchant(ItemMeta meta) {
+        if (meta == null) return false;
+        if (meta instanceof EnchantmentStorageMeta stored) return stored.hasStoredEnchants();
+        return meta.hasEnchants();
     }
 
     /** The book key of a platform enchantment (the minecraft: namespace folds into the bare path). */

@@ -1,7 +1,12 @@
 package com.argutus.market;
 
+import com.argutus.market.command.DivinityParityCommands;
+import com.argutus.market.command.EnchantItems;
 import com.argutus.market.command.MailCommands;
 import com.argutus.market.command.MarketCommands;
+import com.argutus.market.command.SellInspector;
+import com.argutus.market.hook.DePlaceholderExpansion;
+import com.argutus.market.logic.ItemAliases;
 import com.argutus.market.economy.DivinityBookExport;
 import com.argutus.market.economy.DivinityEconomyPort;
 import com.argutus.market.economy.DivinityFiles;
@@ -43,6 +48,9 @@ import org.bukkit.plugin.ServicePriority;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.LinkedHashMap;
@@ -92,6 +100,10 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
     private DivinityBookExport divinityExport;
     private MailStore mailStore;
     private MailService mailService;
+    /** §M20 (0.4.0): Divinity's shorthand alias tables — loaded at enable, reloaded by the Divinity import. */
+    private ItemAliases itemAliases = ItemAliases.empty();
+    private MarketCommands marketCommands;
+    private DivinityParityCommands parityCommands;
     private NostrSigner signer;
     private PriceFeed priceFeed;
     private FederationService federation;
@@ -182,6 +194,7 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
     @Override
     public void onEnable() {
         saveDefaultConfig();
+        loadItemAliases();
 
         String zoneName = getConfig().getString("day-zone", "");
         if (zoneName != null && !zoneName.isBlank()) {
@@ -298,13 +311,23 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         priceFeed.publishProfile();
 
         var cmd = new MarketCommands(this, service, rebuilds);
+        marketCommands = cmd;
+        cmd.setItemAliases(itemAliases);
         // The one-time Divinity import (§M16): the host supplies
         // the source — DivinityEconomy's data folder beside this
         // plugin's folder in plugins/. In standalone mode this
         // command is the ONLY code path that ever reads it.
-        cmd.setImporter(force -> service.importDivinity(
-                new DivinityFiles(new File(getDataFolder().getParentFile(), "DivinityEconomy")),
-                force, dayIndex(), System.currentTimeMillis()));
+        // §M20: the alias tables ride the import — a successful
+        // import reloads them from Divinity's live files, so a
+        // fresh install picks up the operator's tables with the
+        // prices.
+        cmd.setImporter(force -> {
+            var result = service.importDivinity(
+                    new DivinityFiles(new File(getDataFolder().getParentFile(), "DivinityEconomy")),
+                    force, dayIndex(), System.currentTimeMillis());
+            if (result.ok()) loadItemAliases();
+            return result;
+        });
 
         // Cross-server mail (§M17): the local mail desk, the
         // courier over the sync relays (content only ever inside
@@ -387,13 +410,25 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         }
         // The Divinity parity set (§M5): one executor for every
         // Divinity-named door, registered as understudies.
-        var parity = new com.argutus.market.command.DivinityParityCommands(this, service);
+        var parity = new DivinityParityCommands(this, service, itemAliases);
+        parityCommands = parity;
         for (String name : java.util.List.of("buy", "sell", "sellall", "handbuy", "handsell", "value", "information",
                 "handinformation", "handvalue", "balance", "listbalances", "listitems", "sendcash",
                 "xpbuy", "xpsell", "ebuy", "esell", "esellall", "evalue", "einfo", "ehandvalue",
-                "editbal", "setbal", "clearbal", "setvalue", "setstock")) {
+                "editbal", "setbal", "clearbal", "setvalue", "setstock",
+                "ping", "ehelp", "esetvalue", "esetstock", "banitem", "banenchant", "reload", "save")) {
             var pc = getCommand(name);
             if (pc != null) { pc.setExecutor(parity); pc.setTabCompleter(parity); }
+        }
+        // The %de_*% placeholders (§M20, GAP-18): registered only
+        // when PlaceholderAPI is present (a softdepend).
+        if (Bukkit.getPluginManager().getPlugin("PlaceholderAPI") != null) {
+            try {
+                new DePlaceholderExpansion(this, service, itemAliases).register();
+                getLogger().info("ArgutusMarket: registered the %de_*% PlaceholderAPI expansion (Divinity parity, §M20).");
+            } catch (Throwable t) {
+                getLogger().warning("ArgutusMarket: PlaceholderAPI expansion registration failed: " + t);
+            }
         }
         // The GUI hub (§M13, 0.2.0): /backupmarket bare and /market
         // gui open it; the chat prompt serves its custom amounts.
@@ -506,6 +541,62 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
             out.put(p.getUniqueId(), economy.balance(p.getUniqueId()));
         }
         return out;
+    }
+
+    /**
+     * Load Divinity's shorthand alias tables (§M20, GAP-21):
+     * DivinityEconomy's own live files win when they exist beside
+     * this plugin (an operator-edited table is the freshest
+     * truth); otherwise the bundled resources extracted from
+     * Divinity's live data folder ship the table. Applied to every
+     * surface that resolves item arguments.
+     */
+    private void loadItemAliases() {
+        File divinityDir = new File(getDataFolder().getParentFile(), "DivinityEconomy");
+        var materials = ItemAliases.parseTable(readAliasSource(divinityDir, "materialAliases.yml", "material-aliases.yml"));
+        var potions = ItemAliases.parseTable(readAliasSource(divinityDir, "potionAliases.yml", "potion-aliases.yml"));
+        var enchants = ItemAliases.parseTable(readAliasSource(divinityDir, "enchantAliases.yml", "enchant-aliases.yml"));
+        itemAliases = new ItemAliases(materials, potions, enchants);
+        EnchantItems.setAliasTable(itemAliases.enchantAliasTable());
+        if (marketCommands != null) marketCommands.setItemAliases(itemAliases);
+        if (parityCommands != null) parityCommands.setItemAliases(itemAliases);
+        getLogger().info("ArgutusMarket: Divinity alias tables loaded — " + itemAliases.itemAliasCount()
+                + " item aliases, " + itemAliases.enchantAliasCount() + " enchant aliases (§M20).");
+    }
+
+    /** One alias table's text: Divinity's live file when present, else the bundled resource; empty when neither exists. */
+    private String readAliasSource(File divinityDir, String liveName, String resourceName) {
+        File live = new File(divinityDir, liveName);
+        if (live.isFile()) {
+            try { return Files.readString(live.toPath(), StandardCharsets.UTF_8); }
+            catch (Exception e) { getLogger().warning("ArgutusMarket: could not read " + live + " (" + e + ") — falling back to the bundled alias table."); }
+        }
+        try (InputStream in = getResource(resourceName)) {
+            return in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            getLogger().warning("ArgutusMarket: could not read the bundled alias table " + resourceName + " (" + e + ").");
+            return "";
+        }
+    }
+
+    /**
+     * The sell rules (§M20, GAP-22), read fresh from config on
+     * every call so a /reload config lands without a restart.
+     * The defaults ARE Divinity's live values: damage scaling
+     * ON, named items ignored (refused), enchanted items refused.
+     */
+    public SellInspector.Rules sellRules() {
+        return new SellInspector.Rules(
+                getConfig().getBoolean("sell-rules.damage-scaling", true),
+                getConfig().getBoolean("sell-rules.ignore-named-items", true),
+                getConfig().getBoolean("sell-rules.refuse-enchanted-items", true));
+    }
+
+    /** The config half of the admin /reload door (§M20, GAP-12): re-read config.yml and re-apply the live-read settings. */
+    public void reloadMarketConfig() {
+        reloadConfig();
+        if (service != null) service.setTradingEnabled(getConfig().getBoolean("market.trading-enabled", true));
+        refreshReferenceBasis();
     }
 
     /** Inject the modded-item reference basis from config into the store (at load and on the tick, so config edits land without a restart — the NPCs discipline). The XP market's seed (§M12) joins the basis while it is enabled, unless the operator priced XP explicitly. The enchant basis (§M15) folds in from Divinity's enchant table while it lives — the file-basis snapshot for the reference-class commodities — with the last-good table kept across an outage. */

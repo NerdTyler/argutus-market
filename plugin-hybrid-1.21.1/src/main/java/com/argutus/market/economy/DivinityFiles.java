@@ -43,6 +43,30 @@ public final class DivinityFiles implements DivinityDataSource {
         }
     }
 
+    /** Divinity's potion-variant table (§M20): the same tolerant parse — token keys at the root, PRICE required, ALLOWED=false excluded. */
+    @Override
+    public Map<String, EconomyPort.LiveEntry> potions() {
+        File f = new File(dataDir, "potions.yml");
+        if (!f.isFile()) return Map.of();
+        try {
+            return DivinityEconomyPort.parse(YamlConfiguration.loadConfiguration(f));
+        } catch (RuntimeException torn) {
+            return Map.of();
+        }
+    }
+
+    /** Divinity's entity-spawner table (§M20): the same tolerant parse over entities.yml. */
+    @Override
+    public Map<String, EconomyPort.LiveEntry> entities() {
+        File f = new File(dataDir, "entities.yml");
+        if (!f.isFile()) return Map.of();
+        try {
+            return DivinityEconomyPort.parse(YamlConfiguration.loadConfiguration(f));
+        } catch (RuntimeException torn) {
+            return Map.of();
+        }
+    }
+
     @Override
     public Map<String, EconomyPort.LiveEntry> enchants() {
         File f = new File(dataDir, "enchants.yml");

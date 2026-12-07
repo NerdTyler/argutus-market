@@ -148,6 +148,7 @@ public final class MarketRebuild {
             }
             case MarketEvent.PRICE_OVERRIDE -> c.setPriceOverride(d.get("item"), Double.parseDouble(d.getOrDefault("price", "0")));
             case MarketEvent.STOCK_SET -> c.applyShadow(d.get("item"), Double.parseDouble(d.getOrDefault("qty", "0")));
+            case MarketEvent.BAN_SET -> c.setBanned(d.get("item"), "1".equals(d.getOrDefault("banned", "0")));
             case MarketEvent.DIVINITY_IMPORT -> {
                 // §M16: the import replays as it ran — snapshot,
                 // imported basis, balance book, and (standalone)

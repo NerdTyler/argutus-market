@@ -42,6 +42,7 @@ public record MarketEvent(long seq, String instanceId, long timestampMillis, Str
     public static final String ADMIN_BALANCE = "ADMIN_BALANCE";
     public static final String PRICE_OVERRIDE = "PRICE_OVERRIDE";
     public static final String STOCK_SET = "STOCK_SET";
+    public static final String BAN_SET = "BAN_SET";
     // 0.3.0 (§M16): the decoupling acts.
     public static final String DIVINITY_IMPORT = "DIVINITY_IMPORT";
     public static final String STANDALONE_START = "STANDALONE_START";

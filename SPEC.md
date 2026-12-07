@@ -366,7 +366,7 @@ the shipped jar's plugin.yml):
 | `/sendcash` | `<player> <amount>` — a Vault transfer in every mode; in promoted mode it draws on the promoted book |
 | `/xpbuy` `/xpsell` | §M12 |
 | `/ebuy` `/esell` | `<enchant> <levels>` on the held item, two-step confirm (§M15) |
-| `/esellall` | strip every enchant on the held item, two-step confirm (§M15) |
+| `/esellall` | strip every enchant in the WHOLE inventory, two-step confirm (§M15; scope corrected in §M20 — Divinity's scope, not held-item) |
 | `/evalue` | `<enchant> <levels>` |
 | `/einfo` | per-level book quote |
 | `/ehandvalue` | the held item's enchants, valued |
@@ -374,8 +374,13 @@ the shipped jar's plugin.yml):
 | admin `/setvalue` (alias `setprice`), `/setstock` | against the price book |
 
 Item arguments accept Divinity-style material names for vanilla AND
-full registry keys for modded — a superset of Divinity's grammar; a
-Divinity-shaped command line parses identically.
+full registry keys for modded — a superset of Divinity's grammar.
+(Corrected in §M20: through 0.3.2 that superset claim was only
+half true — Divinity's shorthand alias tables, its quantity-less
+forms, its comma sellall grammar, and several argument shapes had
+no Argutus reading, so a Divinity-shaped command line did NOT
+always parse identically. 0.4.0 closes the grammar in full; see
+§M20.)
 
 **Collision rule**: while DivinityEconomy is installed, its
 registrations answer the bare names — it is the live economy.
@@ -410,10 +415,14 @@ listener only translates clicks.
 0.3.0, **none among economy surfaces**. Economy mail — the last
 named gap — is an Argutus feature now (§M17: `/mail`,
 `/market mail`, `/market linknpub`), superseding the earlier
-ruling that left it Divinity-only. The only Divinity-named
-surface still unported is `ehelp`, a static help listing —
-documentation, not an economy surface. If Divinity dies
-forever, nothing a player or an NPC depends on dies with it.
+ruling that left it Divinity-only. (Corrected in §M20: the
+0.3.x claim that `ehelp` was "the only unported surface" was
+wrong — the 0.3.2 parity audit found 23 gaps behind it,
+including the whole PlaceholderAPI expansion, the alias
+tables, and the variant price books. 0.4.0 ports `ehelp` too
+and closes the audit; the one deliberate exception is
+Divinity's money-notification inbox, which Tyler ruled out —
+Argutus mail (§M17) is its own design, not a parity target.)
 
 ## §M14 Config reference (abridged)
 
@@ -776,10 +785,13 @@ the BLOCKED posture governs what is visible at load.
 
 The gap (live, 2026-12-06): a player ran
 `/sell COBBLESTONE max` and was refused — "Amount must be
-a positive number." DivinityEconomy accepted `max` (and
-`all`) as a sell amount, meaning everything the seller
-holds; the §M5 parity port parsed amounts as bare integers
-only and never implemented the words.
+a positive number." DivinityEconomy accepted `max` as a
+sell amount, meaning everything the seller holds; the §M5
+parity port parsed amounts as bare integers only and never
+implemented the words. (Correction, §M20: Divinity's sell
+bytecode checks the `max` word ONLY — `all` was never a
+Divinity word. Argutus accepts `all` alongside `max` as a
+deliberate superset and keeps it.)
 
 **The rule.** On the SELL side only, the amount argument
 of the parity doors accepts `max` or `all` (any case),
@@ -808,15 +820,168 @@ the typed word, so re-running a keyword command after the
 held count changed re-judges against the new count and
 re-arms rather than confirming a stale quantity.
 
-**The buy side is deliberately untouched.** `/buy`,
-`/handbuy`, `/ebuy`, and `/xpbuy` stay numeric-only: what
-"buy max" would mean — capped by balance, by book stock,
+**The buy side is deliberately untouched** (in 0.3.2).
+`/buy`, `/handbuy`, `/ebuy`, and `/xpbuy` stay numeric-only:
+what "buy max" would mean — capped by balance, by book stock,
 or by both — is the owner's ruling to make, not this
 port's. A buy command given `max` keeps today's
-not-a-positive-number refusal.
+not-a-positive-number refusal. (Superseded in §M20: Tyler
+ruled for Divinity's behaviour — 0.4.0 gives the item/XP buy
+doors `max` with Divinity's free-space / max-tradable
+semantics; `/ebuy` stays numeric, as Divinity's enchant buy
+has no max form in the jar's grammar either.)
 
-Honest seam: the market's own legacy door,
-`/backupmarket sell <item> <qty>`, still parses a bare
-quantity and refuses the words the same way. It is not a
-Divinity name and was outside this fix's scope; the words
-reach it only on a follow-up call.
+Honest seam (closed in §M20): the market's own legacy door,
+`/backupmarket sell <item> <qty>`, parsed a bare quantity
+and refused the words the same way in 0.3.2. 0.4.0 routes
+its amounts through the same AmountWords parser — the
+legacy door speaks the same amount language as every other
+door now.
+
+## §M20 The full Divinity parity closure (0.4.0)
+
+Tyler's order (2026-12-07): close EVERY gap in the 0.3.2
+parity audit (PARITY-AUDIT-0.3.2.md — 23 gaps, 7 cosmetics,
+against the DivinityEconomy 4.0.0 jar's bytecode and the live
+data folder); where a gap was design-flavoured, ADOPT
+DIVINITY'S BEHAVIOUR as the default. One exception, Tyler's
+ruling minutes later ("except mail, keep our mail"): audit
+gaps 14 and 15 — Divinity's money-notification inbox
+(`/readmail`, `/clearmail`, `/economynotifications`) — are
+deliberately NOT closed. Argutus mail (§M17) is its own
+design, not a parity target; no inbox was built and the mail
+surface is untouched by this section.
+
+**Amount grammar (gaps 1, 2, 3, 5, 23).** Every trade door
+now reads Divinity's full amount grammar. Quantity-less forms
+default to 1: `/buy`, `/sell`, `/handbuy`, `/handsell`,
+`/xpbuy`, `/xpsell`, `/esell`. Buy-side `max`: `/buy <item>
+max` fills the player's free inventory space for that item
+(Divinity's getAvailableSpace, still bounded by balance,
+stock, and the judge); `/handbuy max` the same for the hand
+item; `/xpbuy max` buys the max tradable XP under the judge
+and caps. `/handvalue` bare or with `max`/`all` values the
+whole held stack. `/esell` with no amount sells 1 level;
+`/esell max` (single-arg) sells ALL enchants on the held
+item; `/esell <enchant> max` keeps its per-enchant meaning.
+`/backupmarket buy|sell` route amounts through the shared
+AmountWords parser with the held/free-space counts — the
+legacy door speaks the same language (closing §M19's honest
+seam).
+
+**Enchant scope (gap 6).** `/esellall` strips the WHOLE
+inventory, Divinity's scope (PlayerManager inventory-wide) —
+the §M13/§M15-era text describing held-item scope as the
+design is corrected above; held-item strip-all survives as
+`/esell max` and the hub's Strip-all tile.
+
+**Sellall grammar (gap 7 — the correctness-critical one).**
+`/sellall` accepts Divinity's comma form: ONE argument may
+carry a comma-separated list, and a leading `!` excludes the
+WHOLE list (`/sellall !dirt,stone` excludes dirt AND stone).
+The space form keeps working; the forms mix. The pure parser
+is `logic/SellAllList`; its tests replay the 0.3.2 incident
+shape and prove the protected items survive.
+
+**Search order (gap 8).** `/search` (listitems) speaks
+Divinity's order vocabulary — ALPHABETICAL/ALPHA/A, PRICE/P/
+VALUE/V, STOCK/S/AMOUNT — with `+`/`-` direction prefixes
+(bare-word defaults: name ascending, price and stock
+descending; Argutus's `name` word stays as a superset). An
+unknown order is an error message, never a silent fallback
+(`logic/SearchOrder`).
+
+**Names (gaps 9, 21).** Every alias in Divinity's plugin.yml
+is registered to the same handlers: pay, transfer (sendcash)
+· hb, hs · val · materialinfo/minfo/iteminfo · handinfo ·
+hv · es, eb, ev, ei, ehv · xps, expsell, leveldown · xpb,
+expbuy, levelup · bt, listbal · itemlist/itemslist/items/
+find · adjustbal, setcash/setbalance, clearcash · de
+(ehelp) · setquantity (setstock). Item arguments resolve
+through Divinity's shorthand alias tables (~26k material,
+~11k potion, 78 enchant entries from its live
+materialAliases.yml / potionAliases.yml /
+enchantAliases.yml) in EVERY item-argument position.
+Resolution order is law: canonical key first, alias table
+second — an alias never shadows a canonical name. The tables
+ship as bundled resources extracted from Divinity's live
+files; Divinity's own live files win when present beside the
+plugin, and a successful `/market import divinity` reloads
+them, so a fresh install gets the tables with the prices
+(`logic/ItemAliases`).
+
+**Variant books (gaps 19, 20).** Potions price by variant
+token (`<POTION_TYPE>_<MATERIAL>`: AWKWARD_POTION,
+LONG_POISON_POTION…) — the book keys variants distinctly,
+the Divinity import folds the live potions.yml table (181
+ALLOWED variants) into the snapshot, and a variant potion
+sells as its variant, never as the base. Entity spawners:
+exactly BOGGED_SPAWNER and BREEZE_SPAWNER trade as distinct
+keys (the live entities.yml's two ALLOWED rows); every other
+spawner stays plain SPAWNER. Token grammar is pure
+(`logic/VariantTokens`); stack identity/creation lives in
+`command/VariantItems`, and every door (parity, legacy, hub)
+keys held items through it.
+
+**Sell rules (gap 22).** Material sells honour Divinity's
+LIVE configuration, as config (`sell-rules.*`) with Divinity's
+live values as defaults: damage scaling ON (a damaged item
+sells pro-rata by remaining durability —
+`logic/DurabilityMath`), named/lored items refused ("…is
+named or lored."), enchanted items refused ("…is
+enchanted."). One valued flow prices every door: stacks are
+valued one by one (`command/SellInspector`), the priced judge
+(`judgeSellPriced`) slices the daily cap proportionally at
+the stack average, consumption walks in valuation order,
+and `executeSellPriced` credits exactly the consumed units'
+re-valued total. `/sellall` and the hub skip refused stacks
+and SAY so (a skipped count rides the prompts).
+
+**Admin surface (gaps 10, 11, 12, 13).** `/esetvalue`
+(esetprice) and `/esetstock` (esetquantity) aim the book acts
+at enchant keys. `/banitem` / `/banenchant` are Divinity's
+ALLOWED toggle as an operator act: a banned key keeps its
+book line, has no quote, and does not trade (the gate names
+the ban); persisted in the book, replayed by the rebuild
+(BAN_SET), two-step confirm for players, direct for console.
+`/reload` and `/save` take Divinity's type argument
+(materials|enchants|potions|entities|experience|config|all):
+save flushes the book/config to disk, reload re-reads them
+(the market types name slices of the one book; config
+re-reads config.yml and re-applies the live settings).
+Balance admin gains Divinity's self forms — a player may
+omit the target (`/editbal <amount>`, `/setbal <amount>`,
+bare `/clearbal`) and the act lands on themselves; console
+must name a target and executes directly.
+
+**Small doors (gaps 16, 17).** `/ping` answers "Pong!".
+`/ehelp` (alias de) is Divinity-shaped help over
+`logic/HelpIndex`: paged listing, one command's entry by
+name or alias, or a term search.
+
+**Placeholders (gap 18).** When PlaceholderAPI is present
+(softdepend; it is installed on both Argutus servers), the
+plugin registers Divinity's `%de_*%` expansion
+(`hook/DePlaceholderExpansion`): player/raw balances,
+balance math, money formatting, material sell/buy values,
+stock and stack size, enchant stock, XP values, the three
+hand values, material/enchant inflation and quantity
+aggregates, and the market/economy enabled + world forms.
+The arithmetic tail grammar is pure (`logic/PlaceholderMath`).
+Argutus has no per-world gates (I-4 stands): enabled worlds
+are all worlds, disabled worlds are none.
+
+**Cosmetics.** `/baltop` gains Divinity's server-total line
+and the caller's own position line; tab completion suggests
+`max`/`all` at amount positions and the search order words
+at the order position.
+
+**Corrections this section makes.** §M13's "ehelp is the
+only unported surface" claim and its "a Divinity-shaped
+command line parses identically" claim are corrected in
+place (both were wrong behind the audit's 23 gaps). §M19's
+"Divinity accepted max (and all)" is corrected in place:
+the jar's sell bytecode checks the `max` word only; `all`
+is an Argutus superset, kept deliberately. §M15/§M13's
+held-item description of `/esellall` is corrected to
+Divinity's whole-inventory scope.

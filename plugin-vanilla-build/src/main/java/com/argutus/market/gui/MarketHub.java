@@ -3,7 +3,8 @@ package com.argutus.market.gui;
 import com.argutus.market.ArgutusMarket;
 import com.argutus.market.command.DivinityParityCommands;
 import com.argutus.market.command.EnchantItems;
-import com.argutus.market.command.MarketCommands;
+import com.argutus.market.command.SellInspector;
+import com.argutus.market.command.VariantItems;
 import com.argutus.market.logic.HubGrid;
 import com.argutus.market.logic.ItemKeys;
 import com.argutus.market.service.MarketService;
@@ -73,8 +74,8 @@ public final class MarketHub implements Listener {
         HubSession.State s = sessions.of(p.getUniqueId());
         s.view("item");
         s.selectedKey(key);
-        Material m = Material.matchMaterial(key);
-        HubGrid.Entry e = new HubGrid.Entry(key, m == null ? null : m.name(),
+        ItemStack iconProbe = VariantItems.create(key, 1);
+        HubGrid.Entry e = new HubGrid.Entry(key, iconProbe == null ? null : iconProbe.getType().name(),
                 service.store().shadowQty(key), service.buyUnit(key), service.sellUnit(key));
         render(p, HubGrid.itemTitle(key), 45,
                 HubGrid.quantities(e, balanceLine(p), liveArm(s), service.tradingEnabled(), noticeLore()));
@@ -142,8 +143,8 @@ public final class MarketHub implements Listener {
             if (MarketService.isXpKey(key) || MarketService.isEnchantKey(key)) continue;
             if (!service.tradeableNow(key)) continue;
             if (service.bookQuote(key) == null) continue;
-            Material m = Material.matchMaterial(key);
-            out.add(new HubGrid.Entry(key, m == null ? null : m.name(),
+            ItemStack probe = VariantItems.create(key, 1);
+            out.add(new HubGrid.Entry(key, probe == null ? null : probe.getType().name(),
                     service.store().shadowQty(key), service.buyUnit(key), service.sellUnit(key)));
         }
         out.sort(Comparator.comparing(HubGrid.Entry::key));
@@ -348,15 +349,23 @@ public final class MarketHub implements Listener {
         long day = plugin.dayIndex();
         MarketService.Judgement j = switch (action) {
             case "buy" -> {
-                if (Material.matchMaterial(key) == null) {
+                if (VariantItems.create(key, 1) == null) {
                     p.sendMessage("§c" + key + " cannot be held as an item.");
                     yield null;
                 }
                 yield service.judgeBuy(p.getUniqueId(), key, qty);
             }
             case "sell" -> {
-                Material m = Material.matchMaterial(key);
-                yield service.judgeSell(p.getUniqueId(), key, qty, m == null ? 0 : count(p, m), day);
+                // §M20 (GAP-22): the hub sells through the valued flow —
+                // damage scaling and the named/enchanted refusals apply
+                // here exactly as at the text doors.
+                Double unit = service.sellUnit(key);
+                int rawHeld = VariantItems.countKey(p.getInventory(), key);
+                if (unit == null || rawHeld <= 0) yield service.judgeSell(p.getUniqueId(), key, qty, rawHeld, day);
+                var v = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), unit, plugin.sellRules(), qty);
+                yield v.eligibleQty() > 0
+                        ? service.judgeSellPriced(p.getUniqueId(), key, v.eligibleQty(), v.totalValue(), day)
+                        : service.judgeSell(p.getUniqueId(), key, qty, rawHeld, day);
             }
             case "xpbuy" -> service.judgeXpBuy(p.getUniqueId(), qty);
             case "xpsell" -> service.judgeXpSell(p.getUniqueId(), qty, DivinityParityCommands.xpOf(p), day);
@@ -399,28 +408,35 @@ public final class MarketHub implements Listener {
         long day = plugin.dayIndex();
         switch (plan.kind()) {
             case BUY -> {
-                Material m = Material.matchMaterial(plan.key());
-                if (m == null) { p.sendMessage("§c" + plan.key() + " cannot be held as an item."); s.clearArm(); reopenCurrent(p); return; }
+                ItemStack delivery = VariantItems.create(plan.key(), plan.qty());
+                if (delivery == null) { p.sendMessage("§c" + plan.key() + " cannot be held as an item."); s.clearArm(); reopenCurrent(p); return; }
                 var out = service.executeBuy(p.getUniqueId(), p.getName(), plan.key(), plan.qty(), day, now);
                 if (!out.ok()) { p.sendMessage("§c" + out.refusal()); s.clearArm(); reopenCurrent(p); return; }
-                var left = p.getInventory().addItem(new ItemStack(m, out.qty()));
+                delivery.setAmount(out.qty());
+                var left = p.getInventory().addItem(delivery);
                 left.values().forEach(st -> p.getWorld().dropItemNaturally(p.getLocation(), st));
                 p.sendMessage("§aBought " + out.qty() + "× " + plan.key() + " for " + HubGrid.fmt(out.total())
                         + (out.realMoney() ? "" : " in backup credit") + ". Balance §f" + HubGrid.fmt(out.balanceAfter()) + "§a.");
             }
             case SELL -> {
-                Material m = Material.matchMaterial(plan.key());
-                if (m == null) { p.sendMessage("§c" + plan.key() + " cannot be sold from here."); s.clearArm(); reopenCurrent(p); return; }
-                var j = service.judgeSell(p.getUniqueId(), plan.key(), plan.qty(), count(p, m), day);
+                Double unit = service.sellUnit(plan.key());
+                int rawHeld = VariantItems.countKey(p.getInventory(), plan.key());
+                if (unit == null || rawHeld <= 0) { p.sendMessage("§c" + plan.key() + " cannot be sold from here."); s.clearArm(); reopenCurrent(p); return; }
+                var rules = plugin.sellRules();
+                var v = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(plan.key()), unit, rules, plan.qty());
+                var j = v.eligibleQty() > 0
+                        ? service.judgeSellPriced(p.getUniqueId(), plan.key(), v.eligibleQty(), v.totalValue(), day)
+                        : service.judgeSell(p.getUniqueId(), plan.key(), plan.qty(), rawHeld, day);
                 if (!j.ok()) { p.sendMessage("§c" + j.refusal()); s.clearArm(); reopenCurrent(p); return; }
-                ItemStack probe = new ItemStack(m, j.qty());
-                if (!MarketCommands.consume(p.getInventory(), m, j.qty())) {
+                var v2 = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(plan.key()), unit, rules, j.qty());
+                if (!SellInspector.consumeValued(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(plan.key()), j.qty(), rules)) {
                     p.sendMessage("§cYou no longer hold that many.");
                     s.clearArm(); reopenCurrent(p); return;
                 }
-                var out = service.executeSellMoney(p.getUniqueId(), p.getName(), plan.key(), j.qty(), day, now);
+                var out = service.executeSellPriced(p.getUniqueId(), p.getName(), plan.key(), j.qty(), v2.totalValue(), day, now);
                 if (!out.ok()) {
-                    p.getInventory().addItem(probe);
+                    ItemStack back = VariantItems.create(plan.key(), j.qty());
+                    if (back != null) p.getInventory().addItem(back);
                     p.sendMessage("§c" + out.refusal());
                 } else {
                     p.sendMessage("§aSold " + out.qty() + "× " + plan.key() + " for " + HubGrid.fmt(out.total())
@@ -487,22 +503,33 @@ public final class MarketHub implements Listener {
 
     private record SellLine(String key, int qty, double total, boolean realMoney) {}
 
+    private record SellAllQuote(List<SellLine> lines, int refusedQty) {}
+
     /** /sellall's quote over the player's inventory: judged lines + their manifest (the parity command's discipline). */
-    private List<SellLine> quoteSellAll(Player p, long day) {
+    private SellAllQuote quoteSellAll(Player p, long day) {
+        // §M20 (GAP-22): stacks group by their VARIANT key and price
+        // through the valued flow — refused stacks are counted, not sold.
         Map<String, Integer> counts = new LinkedHashMap<>();
         for (ItemStack st : p.getInventory().getContents()) {
             if (st == null || st.getType() == Material.AIR) continue;
-            String key = ItemKeys.keyOf(st.getType().name());
+            String key = VariantItems.keyOfItem(st);
             if (MarketService.isXpKey(key) || MarketService.isEnchantKey(key)) continue;
             if (!service.tradeableNow(key) || service.itemGateError(key) != null) continue;
             counts.merge(key, st.getAmount(), Integer::sum);
         }
+        var rules = plugin.sellRules();
         List<SellLine> lines = new ArrayList<>();
+        int refused = 0;
         for (var e : counts.entrySet()) {
-            var j = service.judgeSell(p.getUniqueId(), e.getKey(), e.getValue(), e.getValue(), day);
+            Double unit = service.sellUnit(e.getKey());
+            if (unit == null) continue;
+            var v = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(e.getKey()), unit, rules, Integer.MAX_VALUE);
+            refused += v.refusedQty();
+            if (v.eligibleQty() <= 0) continue;
+            var j = service.judgeSellPriced(p.getUniqueId(), e.getKey(), v.eligibleQty(), v.totalValue(), day);
             if (j.ok()) lines.add(new SellLine(e.getKey(), j.qty(), j.total(), j.realMoney()));
         }
-        return lines;
+        return new SellAllQuote(lines, refused);
     }
 
     private static String manifestOf(List<SellLine> lines) {
@@ -519,33 +546,46 @@ public final class MarketHub implements Listener {
         if (!service.tradingEnabled()) { p.sendMessage("§c" + MarketService.TRADING_OFF_REFUSAL); return; }
         long day = plugin.dayIndex();
         long now = System.currentTimeMillis();
-        List<SellLine> lines = quoteSellAll(p, day);
-        if (lines.isEmpty()) { p.sendMessage("§eNothing tradeable to sell."); return; }
+        SellAllQuote quote = quoteSellAll(p, day);
+        List<SellLine> lines = quote.lines();
+        if (lines.isEmpty()) {
+            p.sendMessage("§eNothing tradeable to sell."
+                    + (quote.refusedQty() > 0 ? " (" + quote.refusedQty() + " named/enchanted item(s) are refused by the market and stay.)" : ""));
+            return;
+        }
         String manifest = manifestOf(lines);
         if (!HubGrid.armMatches(s.arm(), "sellall", manifest, now)) {
             double total = lines.stream().mapToDouble(SellLine::total).sum();
             boolean real = lines.get(0).realMoney();
             s.arm(new HubGrid.Arm("sellall", "", 0, total, real, manifest, now + HubGrid.ARM_TTL_MILLIS));
             p.sendMessage("§eSell all (" + lines.size() + " kinds) for about " + HubGrid.fmt(total)
-                    + (real ? "" : " in backup credit") + "? Click §fSell all§e again to confirm.");
+                    + (real ? "" : " in backup credit") + "? Click §fSell all§e again to confirm."
+                    + (quote.refusedQty() > 0 ? " §7Skipped " + quote.refusedQty() + " named/enchanted item(s)." : ""));
             return;
         }
         s.clearArm();
         double earned = 0;
         int kinds = 0, failed = 0;
         boolean anyReal = lines.get(0).realMoney();
+        var rules = plugin.sellRules();
         for (SellLine l : lines) {
-            Material m = Material.matchMaterial(l.key());
-            if (m == null) { failed++; continue; }
-            ItemStack probe = new ItemStack(m, l.qty());
-            if (!MarketCommands.consume(p.getInventory(), m, l.qty())) { failed++; continue; }
-            var out = service.executeSellMoney(p.getUniqueId(), p.getName(), l.key(), l.qty(), day, now);
-            if (!out.ok()) { p.getInventory().addItem(probe); failed++; continue; }
+            Double unit = service.sellUnit(l.key());
+            if (unit == null) { failed++; continue; }
+            var v = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(l.key()), unit, rules, l.qty());
+            if (!SellInspector.consumeValued(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(l.key()), l.qty(), rules)) { failed++; continue; }
+            var out = service.executeSellPriced(p.getUniqueId(), p.getName(), l.key(), l.qty(), v.totalValue(), day, now);
+            if (!out.ok()) {
+                ItemStack back = VariantItems.create(l.key(), l.qty());
+                if (back != null) p.getInventory().addItem(back);
+                failed++;
+                continue;
+            }
             earned += out.total();
             kinds++;
         }
         p.sendMessage("§aSold all: +" + HubGrid.fmt(earned) + (anyReal ? "" : " in backup credit")
                 + " (" + kinds + " kinds" + (failed > 0 ? ", " + failed + " failed — items restored" : "")
+                + (quote.refusedQty() > 0 ? ", " + quote.refusedQty() + " named/enchanted skipped" : "")
                 + "). Balance §f" + HubGrid.fmt(service.displayedBalance(p.getUniqueId())) + "§a.");
         openBoard(p);
     }
@@ -555,22 +595,36 @@ public final class MarketHub implements Listener {
         if (!service.tradingEnabled()) { p.sendMessage("§c" + MarketService.TRADING_OFF_REFUSAL); return; }
         ItemStack hand = p.getInventory().getItemInMainHand();
         if (hand == null || hand.getType() == Material.AIR) { p.sendMessage("§cYour hand is empty."); return; }
-        Material m = hand.getType();
-        String key = ItemKeys.keyOf(m.name());
+        // §M20: the hand stack trades as its VARIANT key (a poison potion
+        // is not a plain potion), and the valued flow prices it — the
+        // sell rules refuse a named/enchanted hand stack here too.
+        String key = VariantItems.keyOfItem(hand);
         String gate = service.itemGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
+        Double unit = service.sellUnit(key);
+        if (unit == null) { p.sendMessage("§c" + key + " is not traded here."); return; }
+        var rules = plugin.sellRules();
         long day = plugin.dayIndex();
         long now = System.currentTimeMillis();
         String sig = key + ":" + hand.getAmount();
         if (HubGrid.armMatches(s.arm(), "sellhand", sig, now)) {
             s.clearArm();
-            var j = service.judgeSell(p.getUniqueId(), key, hand.getAmount(), count(p, m), day);
+            var v = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), unit, rules, hand.getAmount());
+            if (v.eligibleQty() <= 0) {
+                p.sendMessage("§c" + (v.firstRefusal() != null ? v.firstRefusal() : "You hold no sellable " + key + "."));
+                return;
+            }
+            var j = service.judgeSellPriced(p.getUniqueId(), key, v.eligibleQty(), v.totalValue(), day);
             if (!j.ok()) { p.sendMessage("§c" + j.refusal()); return; }
-            ItemStack probe = new ItemStack(m, j.qty());
-            if (!MarketCommands.consume(p.getInventory(), m, j.qty())) { p.sendMessage("§cYou no longer hold that many."); return; }
-            var out = service.executeSellMoney(p.getUniqueId(), p.getName(), key, j.qty(), day, now);
+            var v2 = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), unit, rules, j.qty());
+            if (!SellInspector.consumeValued(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), j.qty(), rules)) {
+                p.sendMessage("§cYou no longer hold that many.");
+                return;
+            }
+            var out = service.executeSellPriced(p.getUniqueId(), p.getName(), key, j.qty(), v2.totalValue(), day, now);
             if (!out.ok()) {
-                p.getInventory().addItem(probe);
+                ItemStack back = VariantItems.create(key, j.qty());
+                if (back != null) p.getInventory().addItem(back);
                 p.sendMessage("§c" + out.refusal());
                 return;
             }
@@ -578,7 +632,12 @@ public final class MarketHub implements Listener {
                     + (out.realMoney() ? "" : " in backup credit") + ". Balance §f" + HubGrid.fmt(out.balanceAfter()) + "§a.");
             return;
         }
-        var j = service.judgeSell(p.getUniqueId(), key, hand.getAmount(), count(p, m), day);
+        var v = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), unit, rules, hand.getAmount());
+        if (v.eligibleQty() <= 0) {
+            p.sendMessage("§c" + (v.firstRefusal() != null ? v.firstRefusal() : "You hold no sellable " + key + "."));
+            return;
+        }
+        var j = service.judgeSellPriced(p.getUniqueId(), key, v.eligibleQty(), v.totalValue(), day);
         if (!j.ok()) { p.sendMessage("§c" + j.refusal()); return; }
         s.arm(new HubGrid.Arm("sellhand", key, j.qty(), j.total(), j.realMoney(), sig, now + HubGrid.ARM_TTL_MILLIS));
         p.sendMessage("§eSell " + j.qty() + "× " + key + " for " + HubGrid.fmt(j.total())

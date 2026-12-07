@@ -2,7 +2,11 @@ package com.argutus.market.command;
 
 import com.argutus.market.ArgutusMarket;
 import com.argutus.market.logic.AmountWords;
+import com.argutus.market.logic.HelpIndex;
+import com.argutus.market.logic.ItemAliases;
 import com.argutus.market.logic.ItemKeys;
+import com.argutus.market.logic.SearchOrder;
+import com.argutus.market.logic.SellAllList;
 import com.argutus.market.logic.XpMath;
 import com.argutus.market.service.MarketService;
 import org.bukkit.Bukkit;
@@ -45,28 +49,44 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
 
     private final ArgutusMarket plugin;
     private final MarketService service;
+    private ItemAliases aliases;
 
     private record Pending(String action, String detail, long expiresAtMillis) {}
     private final Map<UUID, Pending> pending = new ConcurrentHashMap<>();
 
     public DivinityParityCommands(ArgutusMarket plugin, MarketService service) {
+        this(plugin, service, ItemAliases.empty());
+    }
+
+    public DivinityParityCommands(ArgutusMarket plugin, MarketService service, ItemAliases aliases) {
         this.plugin = plugin;
         this.service = service;
+        this.aliases = aliases == null ? ItemAliases.empty() : aliases;
     }
+
+    /** Re-point the alias table (§M20): the Divinity import reloads it from Divinity's live files. */
+    public void setItemAliases(ItemAliases aliases) { this.aliases = aliases == null ? ItemAliases.empty() : aliases; }
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         String name = command.getName().toLowerCase(Locale.ROOT);
-        boolean adminCmd = switch (name) { case "editbal", "setbal", "clearbal", "setvalue", "setstock" -> true; default -> false; };
+        boolean adminCmd = switch (name) {
+            case "editbal", "setbal", "clearbal", "setvalue", "setstock",
+                 "esetvalue", "esetstock", "banitem", "banenchant", "reload", "save" -> true;
+            default -> false;
+        };
         if (adminCmd) {
             if (!sender.hasPermission("argutusmarket.admin")) { sender.sendMessage("§cAdmin only."); return true; }
             return admin(sender, name, args);
         }
+        // /ping answers anyone, in every state (GAP-16): Divinity's PING_PingResponse.
+        if (name.equals("ping")) { sender.sendMessage("Pong!"); return true; }
         if (!(sender instanceof Player p)) { sender.sendMessage("§cThat command is player-only."); return true; }
         switch (name) {
             case "balance" -> balance(p, args);
             case "sendcash" -> sendcash(p, args, label);
             case "listbalances" -> baltop(p, args);
+            case "ehelp" -> ehelp(p, args);
             default -> {
                 String gate = service.gateError(plugin.dayIndex());
                 if (gate != null) { p.sendMessage(gate); return true; }
@@ -131,9 +151,60 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
             var e = rows.get(i);
             p.sendMessage("§7" + (i + 1) + ". §f" + nameOf(Bukkit.getOfflinePlayer(e.getKey())) + " §7— §f" + fmt(e.getValue()));
         }
+        // §M20 (C-1): Divinity dresses the list with the server total and the
+        // reader's own position; Argutus showed the bare page.
+        double serverTotal = rows.stream().mapToDouble(Map.Entry::getValue).sum();
+        p.sendMessage("§7Server total: §f" + fmt(serverTotal) + "§7 across " + rows.size() + " account(s).");
+        for (int i = 0; i < rows.size(); i++) {
+            if (rows.get(i).getKey().equals(p.getUniqueId())) {
+                p.sendMessage("§7Your position: §f#" + (i + 1) + " §7— §f" + fmt(rows.get(i).getValue()));
+                break;
+            }
+        }
         if (service.state() == MarketService.State.MIRRORING) {
             p.sendMessage("§7(from the market's balance book — the last sweep of Divinity balances)");
         }
+    }
+
+    /** /ehelp (GAP-17): Divinity's help browser — pages of the command listing, one command's entry, or a term search. */
+    private void ehelp(Player p, String[] args) {
+        var entries = HelpIndex.entries();
+        if (args.length == 0) { helpPage(p, entries, 1, "Argutus Market — help"); return; }
+        Integer pageArg = tryInt(args[0]);
+        if (pageArg != null && args.length == 1) { helpPage(p, entries, pageArg, "Argutus Market — help"); return; }
+        if (args.length == 1) {
+            var entry = HelpIndex.find(entries, args[0]);
+            if (entry != null) { helpEntry(p, entry); return; }
+            var found = HelpIndex.search(entries, args[0]);
+            if (found.isEmpty()) { p.sendMessage("§eNo help matches '" + args[0] + "'. /ehelp lists every command."); return; }
+            helpPage(p, found, 1, "Help matching '" + args[0] + "'");
+            return;
+        }
+        // /ehelp <term> <page>
+        var found = HelpIndex.search(entries, args[0]);
+        Integer pg = tryInt(args[1]);
+        if (found.isEmpty()) { p.sendMessage("§eNo help matches '" + args[0] + "'."); return; }
+        helpPage(p, found, pg == null ? 1 : pg, "Help matching '" + args[0] + "'");
+    }
+
+    private void helpPage(Player p, List<HelpIndex.Entry> entries, int page, String title) {
+        int pages = HelpIndex.pageCount(entries.size());
+        int pg = Math.max(1, Math.min(page, pages));
+        p.sendMessage("§6=== " + title + " (page " + pg + "/" + pages + ") ===");
+        for (var e : HelpIndex.page(entries, pg)) {
+            p.sendMessage("§f" + e.usage() + "§7 — " + e.blurb());
+        }
+        p.sendMessage("§7/ehelp <command> for one command, /ehelp <page> to browse.");
+    }
+
+    private void helpEntry(Player p, HelpIndex.Entry e) {
+        p.sendMessage("§6" + e.name() + "§e — " + e.blurb());
+        p.sendMessage("§7Usage: §f" + e.usage());
+        if (!e.aliases().isEmpty()) p.sendMessage("§7Aliases: §f" + String.join(", ", e.aliases()));
+    }
+
+    private static Integer tryInt(String s) {
+        try { return Integer.parseInt(s.trim()); } catch (RuntimeException e) { return null; }
     }
 
     private void sendcash(Player p, String[] args, String label) {
@@ -160,46 +231,66 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
     // ------------------------------------------------------------ trade doors
 
     private void buy(Player p, String[] args, String label) {
-        if (args.length < 2) { p.sendMessage("§eUsage: /" + label + " <material> <amount>"); return; }
-        String key = ItemKeys.keyOf(args[0]);
-        int want = parseInt(args[1], -1);
+        if (args.length < 1) { p.sendMessage("§eUsage: /" + label + " <material> [amount|max]"); return; }
+        String key = resolveItemKey(args[0]);
+        // §M20 (GAP-1/GAP-2): a missing amount defaults to 1, Divinity's way;
+        // max fills the free inventory space for the item (its getAvailableSpace
+        // semantic), then the judge's stock/balance/cap fences apply as always.
+        // The echo keeps the typed word so a keyword re-run re-resolves.
+        int want;
+        String echoAmount;
+        if (args.length < 2) { want = 1; echoAmount = "1"; }
+        else if (AmountWords.isKeyword(args[1])) { want = VariantItems.freeSpaceFor(p.getInventory(), key); echoAmount = args[1]; }
+        else { want = parseInt(args[1], -1); echoAmount = args[1]; }
         if (want <= 0) { p.sendMessage("§cAmount must be a positive number."); return; }
-        doBuy(p, key, want, label, "/" + label + " " + args[0] + " " + want);
+        doBuy(p, key, want, label, "/" + label + " " + args[0] + " " + echoAmount);
     }
 
     private void sell(Player p, String[] args, String label) {
-        if (args.length < 2) { p.sendMessage("§eUsage: /" + label + " <material> <amount>"); return; }
-        Material mat = Material.matchMaterial(ItemKeys.keyOf(args[0]));
-        if (mat == null) { p.sendMessage("§cUnknown item: " + args[0]); return; }
-        // §M19: max/all resolve against the held count; the echo keeps the typed
-        // word so the confirm re-run re-judges against the held count at that moment.
-        int want = AmountWords.parse(args[1], heldOf(p, mat));
+        if (args.length < 1) { p.sendMessage("§eUsage: /" + label + " <material> [amount|max|all]"); return; }
+        String key = resolveItemKey(args[0]);
+        if (VariantItems.create(key, 1) == null && !ItemKeys.isModdedKey(key)) { p.sendMessage("§cUnknown item: " + args[0]); return; }
+        // §M20 (GAP-1): a missing amount defaults to 1. §M19: max/all resolve
+        // against the held count — since 0.4.0 the ELIGIBLE held count (the
+        // sell rules refuse named/enchanted stacks, and a keyword must never
+        // promise units that cannot sell).
+        String amountWord = args.length < 2 ? "1" : args[1];
+        int want;
+        if (AmountWords.isKeyword(amountWord)) {
+            want = SellInspector.eligibleHeld(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), rules());
+        } else {
+            want = parseInt(amountWord, -1);
+        }
         if (want <= 0) { p.sendMessage("§cAmount must be a positive number."); return; }
-        doSell(p, mat, want, label, "/" + label + " " + args[0] + " " + args[1]);
+        doSell(p, key, want, label, "/" + label + " " + args[0] + " " + amountWord);
     }
 
     private void hand(Player p, String[] args, String label, boolean buying) {
         ItemStack handItem = p.getInventory().getItemInMainHand();
         if (handItem == null || handItem.getType() == Material.AIR) { p.sendMessage("§cYour hand is empty."); return; }
-        if (args.length < 1) { p.sendMessage("§eUsage: /" + label + " <amount>"); return; }
+        String key = VariantItems.keyOfItem(handItem);
+        // §M20 (GAP-1/GAP-2): bare hand doors default to 1; handbuy max fills
+        // the free space for the hand item; handsell max/all take the eligible held.
+        String amountWord = args.length < 1 ? "1" : args[0];
         if (buying) {
-            // The buy side stays numeric-only (§M19): a buy-max semantic is the owner's call, not this port's.
-            int want = parseInt(args[0], -1);
+            int want = AmountWords.isKeyword(amountWord)
+                    ? VariantItems.freeSpaceFor(p.getInventory(), key)
+                    : parseInt(amountWord, -1);
             if (want <= 0) { p.sendMessage("§cAmount must be a positive number."); return; }
-            String key = ItemKeys.keyOf(handItem.getType().getKey().toString());
-            doBuy(p, key, want, label, "/" + label + " " + want);
+            doBuy(p, key, want, label, "/" + label + " " + amountWord);
         } else {
-            int want = AmountWords.parse(args[0], heldOf(p, handItem.getType()));
+            int want = AmountWords.isKeyword(amountWord)
+                    ? SellInspector.eligibleHeld(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), rules())
+                    : parseInt(amountWord, -1);
             if (want <= 0) { p.sendMessage("§cAmount must be a positive number."); return; }
-            doSell(p, handItem.getType(), want, label, "/" + label + " " + args[0]);
+            doSell(p, key, want, label, "/" + label + " " + amountWord);
         }
     }
 
     private void doBuy(Player p, String key, int want, String label, String echo) {
         String gate = service.itemGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
-        Material mat = Material.matchMaterial(key);
-        if (mat == null) { p.sendMessage("§c" + key + " cannot be held as an item."); return; }
+        if (VariantItems.create(key, 1) == null) { p.sendMessage("§c" + key + " cannot be held as an item."); return; }
         var j = service.judgeBuy(p.getUniqueId(), key, want);
         if (!j.ok()) { p.sendMessage("§c" + j.refusal()); pending.remove(p.getUniqueId()); return; }
         if (!confirmArmed(p, "buy", key + ":" + j.qty())) {
@@ -209,27 +300,59 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         pending.remove(p.getUniqueId());
         var out = service.executeBuy(p.getUniqueId(), p.getName(), key, want, plugin.dayIndex(), System.currentTimeMillis());
         if (!out.ok()) { p.sendMessage("§c" + out.refusal()); return; }
-        var leftover = p.getInventory().addItem(new ItemStack(mat, out.qty()));
-        leftover.values().forEach(it -> p.getWorld().dropItemNaturally(p.getLocation(), it));
+        ItemStack delivery = VariantItems.create(key, out.qty());
+        if (delivery != null) {
+            var leftover = p.getInventory().addItem(delivery);
+            leftover.values().forEach(it -> p.getWorld().dropItemNaturally(p.getLocation(), it));
+        }
         p.sendMessage("§aBought " + out.qty() + "× " + key + " for " + fmt(out.total()) + ". Balance: " + fmt(out.balanceAfter()) + ".");
     }
 
-    private void doSell(Player p, Material mat, int want, String label, String echo) {
-        String key = ItemKeys.keyOf(mat.getKey().toString());
+    /**
+     * The valued sell (§M20 — GAP-19/20/22): the units are
+     * valued stack by stack under the sell rules (variant
+     * tokens price as themselves; damaged units scale;
+     * named/enchanted stacks refuse), judged by the priced
+     * judge, consumed in the same inventory order they were
+     * valued in, and paid at the consumed units' re-valued
+     * total — the money that lands is the consumed items'
+     * value, never a stale quote.
+     */
+    private void doSell(Player p, String key, int want, String label, String echo) {
         String gate = service.itemGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
-        int held = heldOf(p, mat);
-        var j = service.judgeSell(p.getUniqueId(), key, want, held, plugin.dayIndex());
+        Double unit = service.sellUnit(key);
+        int rawHeld = VariantItems.countKey(p.getInventory(), key);
+        if (unit == null || rawHeld <= 0) {
+            // Let the flat judge speak its standing refusal (unpriced / you hold none).
+            var j0 = service.judgeSell(p.getUniqueId(), key, want, rawHeld, plugin.dayIndex());
+            if (!j0.ok()) { p.sendMessage("§c" + j0.refusal()); pending.remove(p.getUniqueId()); }
+            return;
+        }
+        var rules = rules();
+        var v = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), unit, rules, want);
+        if (v.eligibleQty() <= 0) {
+            if (v.firstRefusal() != null) p.sendMessage("§c" + v.firstRefusal());
+            else p.sendMessage("§cYou hold no sellable " + key + ".");
+            pending.remove(p.getUniqueId());
+            return;
+        }
+        var j = service.judgeSellPriced(p.getUniqueId(), key, v.eligibleQty(), v.totalValue(), plugin.dayIndex());
         if (!j.ok()) { p.sendMessage("§c" + j.refusal()); pending.remove(p.getUniqueId()); return; }
         if (!confirmArmed(p, "sell", key + ":" + j.qty())) {
             p.sendMessage("§eSell " + j.qty() + "× " + key + " for " + fmt(j.total()) + (j.realMoney() ? "" : " backup credit") + "? Run " + echo + " again to confirm.");
             return;
         }
         pending.remove(p.getUniqueId());
-        if (!MarketCommands.consume(p.getInventory(), mat, j.qty())) { p.sendMessage("§cCould not take the items — sale cancelled."); return; }
-        var out = service.executeSellMoney(p.getUniqueId(), p.getName(), key, j.qty(), plugin.dayIndex(), System.currentTimeMillis());
+        var v2 = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), unit, rules, j.qty());
+        if (!SellInspector.consumeValued(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), j.qty(), rules)) {
+            p.sendMessage("§cCould not take the items — sale cancelled.");
+            return;
+        }
+        var out = service.executeSellPriced(p.getUniqueId(), p.getName(), key, j.qty(), v2.totalValue(), plugin.dayIndex(), System.currentTimeMillis());
         if (!out.ok()) {
-            p.getInventory().addItem(new ItemStack(mat, j.qty()));
+            ItemStack back = VariantItems.create(key, j.qty());
+            if (back != null) p.getInventory().addItem(back);
             p.sendMessage("§c" + out.refusal());
             return;
         }
@@ -238,35 +361,50 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
 
     private void sellall(Player p, String[] args, String label) {
         if (!service.tradingEnabled()) { p.sendMessage("§c" + MarketService.TRADING_OFF_REFUSAL); return; }
-        List<String> include = new ArrayList<>();
-        List<String> exclude = new ArrayList<>();
-        for (String a : args) {
-            if (a.startsWith("!")) exclude.add(ItemKeys.keyOf(a.substring(1)));
-            else include.add(ItemKeys.keyOf(a));
-        }
-        Map<Material, Integer> byMat = new LinkedHashMap<>();
+        // §M20 (GAP-7): the comma grammar — one list argument, a leading !
+        // excludes the WHOLE list — parsed by logic/SellAllList, so
+        // /sellall !dirt,stone protects dirt and stone. The space form and
+        // per-item ! keep working (the parser holds both shapes).
+        var parsed = SellAllList.parse(args, this::resolveItemKey);
+        List<String> include = parsed.include();
+        List<String> exclude = parsed.exclude();
+        // Group by book key — variant-aware (§M20): a poison potion is its
+        // token's line, not the base material's.
+        Map<String, Integer> byKey = new LinkedHashMap<>();
         for (ItemStack it : p.getInventory().getContents()) {
-            if (it != null && it.getType() != Material.AIR) byMat.merge(it.getType(), it.getAmount(), Integer::sum);
+            if (it != null && it.getType() != Material.AIR) byKey.merge(VariantItems.keyOfItem(it), it.getAmount(), Integer::sum);
         }
+        var rules = rules();
         StringBuilder manifest = new StringBuilder();
         double total = 0;
         int lines = 0;
-        for (var e : byMat.entrySet()) {
-            String key = ItemKeys.keyOf(e.getKey().getKey().toString());
-            if (MarketService.isXpKey(key)) continue;
+        int skippedRefused = 0;
+        for (var e : byKey.entrySet()) {
+            String key = e.getKey();
+            if (MarketService.isXpKey(key) || MarketService.isEnchantKey(key)) continue;
             if (!include.isEmpty() && !include.contains(key)) continue;
             if (exclude.contains(key)) continue;
             if (!service.tradeableNow(key)) continue;
-            var j = service.judgeSell(p.getUniqueId(), key, e.getValue(), e.getValue(), plugin.dayIndex());
+            Double unit = service.sellUnit(key);
+            if (unit == null) continue;
+            var v = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), unit, rules, e.getValue());
+            skippedRefused += v.refusedQty();
+            if (v.eligibleQty() <= 0) continue;
+            var j = service.judgeSellPriced(p.getUniqueId(), key, v.eligibleQty(), v.totalValue(), plugin.dayIndex());
             if (!j.ok() || j.qty() <= 0) continue;
             if (manifest.length() > 0) manifest.append(';');
             manifest.append(key).append('=').append(j.qty());
             total += j.total();
             lines++;
         }
-        if (lines == 0) { p.sendMessage("§eNothing tradeable to sell."); return; }
+        if (lines == 0) {
+            p.sendMessage("§eNothing tradeable to sell."
+                    + (skippedRefused > 0 ? " (§f" + skippedRefused + "§e named/enchanted item(s) don't sell as material.)" : ""));
+            return;
+        }
         if (!confirmArmed(p, "sellall", manifest.toString())) {
-            p.sendMessage("§eSell " + lines + " item type(s) for about " + fmt(total) + "? Run /" + label + (args.length == 0 ? "" : " " + String.join(" ", args)) + " again to confirm.");
+            p.sendMessage("§eSell " + lines + " item type(s) for about " + fmt(total) + "? Run /" + label + (args.length == 0 ? "" : " " + String.join(" ", args)) + " again to confirm."
+                    + (skippedRefused > 0 ? " §7(" + skippedRefused + " named/enchanted item(s) stay — they don't sell as material.)" : ""));
             return;
         }
         pending.remove(p.getUniqueId());
@@ -276,18 +414,21 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
             int eq = part.indexOf('=');
             String key = part.substring(0, eq);
             int qty = Integer.parseInt(part.substring(eq + 1));
-            Material mat = Material.matchMaterial(key);
-            if (mat == null) continue;
-            if (!MarketCommands.consume(p.getInventory(), mat, qty)) continue;
-            var out = service.executeSellMoney(p.getUniqueId(), p.getName(), key, qty, plugin.dayIndex(), System.currentTimeMillis());
+            Double unit = service.sellUnit(key);
+            if (unit == null) continue;
+            var v2 = SellInspector.valuate(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), unit, rules, qty);
+            if (!SellInspector.consumeValued(p.getInventory(), it -> VariantItems.keyOfItem(it).equals(key), qty, rules)) continue;
+            var out = service.executeSellPriced(p.getUniqueId(), p.getName(), key, qty, v2.totalValue(), plugin.dayIndex(), System.currentTimeMillis());
             if (!out.ok()) {
-                p.getInventory().addItem(new ItemStack(mat, qty));
+                ItemStack back = VariantItems.create(key, qty);
+                if (back != null) p.getInventory().addItem(back);
                 continue;
             }
             earned += out.total();
             sold++;
         }
-        p.sendMessage("§aSold " + sold + " item type(s) for " + fmt(earned) + ". Balance: " + fmt(service.displayedBalance(p.getUniqueId())) + ".");
+        p.sendMessage("§aSold " + sold + " item type(s) for " + fmt(earned) + ". Balance: " + fmt(service.displayedBalance(p.getUniqueId())) + "."
+                + (skippedRefused > 0 ? " §7Skipped " + skippedRefused + " named/enchanted item(s)." : ""));
     }
 
     // ------------------------------------------------------------ quote doors
@@ -300,7 +441,7 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
             key = ItemKeys.keyOf(it.getType().getKey().toString());
         } else {
             if (args.length < 1) { p.sendMessage("§eUsage: /information <material>"); return; }
-            key = ItemKeys.keyOf(args[0]);
+            key = resolveItemKey(args[0]);
         }
         String gate = service.itemGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
@@ -316,25 +457,38 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         if (hand) {
             ItemStack it = p.getInventory().getItemInMainHand();
             if (it == null || it.getType() == Material.AIR) { p.sendMessage("§cYour hand is empty."); return; }
-            key = ItemKeys.keyOf(it.getType().getKey().toString());
-            if (args.length < 1) { p.sendMessage("§eUsage: /handvalue <amount>"); return; }
-            amount = parseInt(args[0], -1);
+            key = VariantItems.keyOfItem(it);
+            // §M20 (GAP-3): bare /handvalue and /handvalue max value the whole
+            // held stack, Divinity's HandValue flag — not 1, not an error.
+            if (args.length < 1 || AmountWords.isKeyword(args[0])) amount = it.getAmount();
+            else amount = parseInt(args[0], -1);
         } else {
-            if (args.length < 2) { p.sendMessage("§eUsage: /value <material> <amount>"); return; }
-            key = ItemKeys.keyOf(args[0]);
-            amount = parseInt(args[1], -1);
+            if (args.length < 1) { p.sendMessage("§eUsage: /value <material> [amount]"); return; }
+            key = resolveItemKey(args[0]);
+            // §M20 (GAP-4): a missing amount defaults to 1.
+            amount = args.length < 2 ? 1 : parseInt(args[1], -1);
         }
         if (amount <= 0) { p.sendMessage("§cAmount must be a positive number."); return; }
         String gate = service.itemGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
-        Double unit = service.sellUnit(key);
-        if (unit == null) { p.sendMessage("§cNo book price for " + key + "."); return; }
-        p.sendMessage("§6" + amount + "× " + key + "§e is worth §f" + fmt(unit * amount) + "§e at the book's sell price (" + fmt(unit) + " each).");
+        Double sell = service.sellUnit(key);
+        if (sell == null) { p.sendMessage("§cNo book price for " + key + "."); return; }
+        Double buy = service.buyUnit(key);
+        // §M20 (C-2): Divinity prints BOTH values; Argutus showed sell only.
+        p.sendMessage("§6" + amount + "× " + key + "§e — sell value §f" + fmt(sell * amount) + "§e (" + fmt(sell) + " each)"
+                + (buy == null ? "" : "§e, buy value §f" + fmt(buy * amount) + "§e (" + fmt(buy) + " each)") + "§e.");
     }
 
     private void search(Player p, String[] args) {
         String needle = args.length >= 1 ? args[0].toUpperCase(Locale.ROOT) : "";
-        String order = args.length >= 2 ? args[1].toLowerCase(Locale.ROOT) : "name";
+        // §M20 (GAP-8): Divinity's order vocabulary (ALPHABETICAL/ALPHA/A,
+        // PRICE/P/VALUE/V, STOCK/S/AMOUNT, +/- direction) — and an unknown
+        // order is an ERROR there, never a silent fallback to name order.
+        SearchOrder.Order order = args.length >= 2 ? SearchOrder.parse(args[1]) : new SearchOrder.Order(SearchOrder.Field.NAME, true);
+        if (order == null) {
+            p.sendMessage("§cUnknown order type: " + args[1] + " — use alphabetical, price, or stock (prefix + or - for direction).");
+            return;
+        }
         int page = args.length >= 3 ? parseInt(args[2], 1) : 1;
         List<String> keys = new ArrayList<>();
         for (String key : service.store().tradeableKeys()) {
@@ -344,10 +498,14 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
             if (service.bookQuote(key) == null) continue;
             keys.add(key);
         }
-        switch (order) {
-            case "price" -> keys.sort((a, b) -> Double.compare(service.bookQuote(b), service.bookQuote(a)));
-            case "stock" -> keys.sort((a, b) -> Double.compare(service.store().shadowQty(b), service.store().shadowQty(a)));
-            default -> keys.sort(String::compareTo);
+        switch (order.field()) {
+            case PRICE -> keys.sort((a, b) -> order.ascending()
+                    ? Double.compare(service.bookQuote(a), service.bookQuote(b))
+                    : Double.compare(service.bookQuote(b), service.bookQuote(a)));
+            case STOCK -> keys.sort((a, b) -> order.ascending()
+                    ? Double.compare(service.store().shadowQty(a), service.store().shadowQty(b))
+                    : Double.compare(service.store().shadowQty(b), service.store().shadowQty(a)));
+            case NAME -> { keys.sort(String::compareTo); if (!order.ascending()) java.util.Collections.reverse(keys); }
         }
         if (keys.isEmpty()) { p.sendMessage("§eNo items match."); return; }
         int pages = (keys.size() + 9) / 10;
@@ -364,9 +522,15 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
 
     private void xp(Player p, String[] args, String label, boolean buying) {
         if (!plugin.xpEnabled()) { p.sendMessage("§cThe XP market is disabled on this server."); return; }
-        if (args.length < 1) { p.sendMessage("§eUsage: /" + label + " <amount>"); return; }
-        // §M19: the sell side resolves max/all against the player's total XP; xpbuy stays numeric-only.
-        int amount = buying ? parseInt(args[0], -1) : AmountWords.parse(args[0], xpOf(p));
+        // §M20 (GAP-1/GAP-2): a missing amount defaults to 1, both sides;
+        // /xpbuy max is Divinity's getMaxTradableExp — the most the book's
+        // stock and the player's balance allow, inside the per-trade cap;
+        // /xpsell max/all stay the player's total XP (§M19).
+        int amount;
+        if (args.length < 1) amount = 1;
+        else if (buying && AmountWords.isKeyword(args[0])) amount = maxTradableXp(p);
+        else if (buying) amount = parseInt(args[0], -1);
+        else amount = AmountWords.parse(args[0], xpOf(p));
         if (amount <= 0) { p.sendMessage("§cAmount must be a positive number."); return; }
         long now = System.currentTimeMillis();
         if (buying) {
@@ -387,7 +551,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
             if (!j.ok()) { p.sendMessage("§c" + j.refusal()); pending.remove(p.getUniqueId()); return; }
             if (!confirmArmed(p, "xpsell", String.valueOf(j.qty()))) {
                 // The echo keeps the typed word (§M19): a keyword re-run re-judges against the XP held then.
-                p.sendMessage("§eSell " + j.qty() + " XP for " + fmt(j.total()) + "? Run /" + label + " " + args[0] + " again to confirm.");
+                String echoWord = args.length < 1 ? "1" : args[0];
+                p.sendMessage("§eSell " + j.qty() + " XP for " + fmt(j.total()) + "? Run /" + label + " " + echoWord + " again to confirm.");
                 return;
             }
             pending.remove(p.getUniqueId());
@@ -400,6 +565,22 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
             }
             p.sendMessage("§aSold " + out.qty() + " XP for " + fmt(out.total()) + ". Balance: " + fmt(out.balanceAfter()) + ".");
         }
+    }
+
+    /**
+     * Divinity's getMaxTradableExp (§M20 — GAP-2), Argutus-shaped:
+     * the most XP a buy could fill — the book's XP stock, what
+     * the player's balance affords at the buy unit, and the
+     * per-trade cap, whichever is smallest. 0 when XP is
+     * unpriced or nothing is affordable (the judge then speaks).
+     */
+    private int maxTradableXp(Player p) {
+        Double unit = service.buyUnit(MarketService.XP_KEY);
+        if (unit == null || unit <= 0) return 0;
+        long stock = (long) Math.floor(service.store().shadowQty(MarketService.XP_KEY));
+        long affordable = (long) Math.floor(service.displayedBalance(p.getUniqueId()) / unit);
+        long want = Math.min(stock, Math.min(affordable, service.maxQtyPerTrade()));
+        return (int) Math.max(0, want);
     }
 
     /** A player's total XP points, from the vanilla curve (level + progress). Public: the GUI hub trades XP through the same helpers. */
@@ -458,14 +639,31 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
     }
 
     private void esell(Player p, String[] args, String label) {
-        if (args.length < 2) { p.sendMessage("§eUsage: /" + label + " <enchant> <levels>"); return; }
-        org.bukkit.enchantments.Enchantment ench = EnchantItems.resolve(args[0]);
-        if (ench == null) { p.sendMessage("§cUnknown enchant: " + args[0]); return; }
-        String key = MarketService.enchantKeyOf(args[0]);
+        if (args.length < 1) { p.sendMessage("§eUsage: /" + label + " <enchant> [levels|max] | /" + label + " max"); return; }
+        // §M20 (GAP-5): Divinity's one-arg forms — `/esell max` sells EVERY
+        // enchant on the held item (its whole-item path), and `/esell
+        // <enchant>` with no levels sells 1 level. The two-arg form (with
+        // §M19's max/all against the held levels) is unchanged.
+        if (args.length == 1 && AmountWords.isKeyword(args[0])) {
+            if (heldItem(p) == null) return; // heldItem speaks the empty-hand refusal
+            stripEnchants(p, "/" + label + " max", "the held item", true);
+            return;
+        }
+        if (args.length == 1) {
+            esellLevels(p, args[0], "1", label);
+            return;
+        }
+        esellLevels(p, args[0], args[1], label);
+    }
+
+    private void esellLevels(Player p, String enchantArg, String levelsArg, String label) {
+        org.bukkit.enchantments.Enchantment ench = EnchantItems.resolve(enchantArg);
+        if (ench == null) { p.sendMessage("§cUnknown enchant: " + enchantArg); return; }
+        String key = MarketService.enchantKeyOf(enchantArg);
         ItemStack hand = heldItem(p);
         if (hand == null) return;
         // §M19: max/all resolve against the levels of this enchant the held item carries.
-        int levels = AmountWords.parse(args[1], EnchantItems.levelOf(hand, ench));
+        int levels = AmountWords.parse(levelsArg, EnchantItems.levelOf(hand, ench));
         if (levels <= 0) { p.sendMessage("§cLevels must be a positive number."); return; }
         String gate = service.enchantGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
@@ -473,7 +671,7 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         if (!j.ok()) { p.sendMessage("§c" + j.refusal()); pending.remove(p.getUniqueId()); return; }
         if (!confirmArmed(p, "esell", key + ":" + j.qty())) {
             p.sendMessage("§eSell " + j.qty() + " level(s) of " + MarketService.enchantPathOf(key) + " from the held item for "
-                    + fmt(j.total()) + (j.realMoney() ? "" : " backup credit") + "? Run /" + label + " " + args[0] + " " + args[1] + " again to confirm.");
+                    + fmt(j.total()) + (j.realMoney() ? "" : " backup credit") + "? Run /" + label + " " + enchantArg + " " + levelsArg + " again to confirm.");
             return;
         }
         pending.remove(p.getUniqueId());
@@ -496,47 +694,88 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
     }
 
     private void esellall(Player p, String label) {
+        // §M20 (GAP-6): Divinity's eSellAll strips the WHOLE inventory
+        // (PlayerManager.getInventoryMaterials) — the held-item-only scope
+        // 0.3.x shipped was a divergence the SPEC misdescribed as the design.
+        stripEnchants(p, "/" + label, "your inventory", false);
+    }
+
+    /**
+     * The shared strip-all (§M20): aggregate every enchant in scope
+     * (the held item alone for /esell max, the whole inventory for
+     * /esellall), judge per enchant against its aggregated held
+     * levels, confirm on the manifest, then strip slot by slot —
+     * money per enchant after its strips land, and a failed
+     * payment restores that enchant's levels slot by slot (the
+     * items order, per enchant).
+     */
+    private void stripEnchants(Player p, String echo, String scope, boolean heldOnly) {
         if (!service.tradingEnabled()) { p.sendMessage("§c" + MarketService.TRADING_OFF_REFUSAL); return; }
-        ItemStack hand = heldItem(p);
-        if (hand == null) return;
-        var all = EnchantItems.allOf(hand);
-        if (all.isEmpty()) { p.sendMessage("§eThe held item carries no enchants."); return; }
+        var inv = p.getInventory();
+        List<Integer> slots = new ArrayList<>();
+        if (heldOnly) slots.add(inv.getHeldItemSlot());
+        else for (int i = 0; i < inv.getSize(); i++) slots.add(i);
+        Map<String, Integer> heldLevels = new LinkedHashMap<>();
+        Map<String, org.bukkit.enchantments.Enchantment> byKey = new LinkedHashMap<>();
+        for (int slot : slots) {
+            for (var e : EnchantItems.allOf(inv.getItem(slot)).entrySet()) {
+                String key = EnchantItems.bookKeyOf(e.getKey());
+                heldLevels.merge(key, e.getValue(), Integer::sum);
+                byKey.putIfAbsent(key, e.getKey());
+            }
+        }
+        if (heldLevels.isEmpty()) {
+            p.sendMessage(heldOnly ? "§eThe held item carries no enchants." : "§eNothing in your inventory carries enchants.");
+            return;
+        }
         StringBuilder manifest = new StringBuilder();
+        Map<String, Integer> judged = new LinkedHashMap<>();
         double total = 0;
-        int lines = 0;
-        for (var e : all.entrySet()) {
-            String key = EnchantItems.bookKeyOf(e.getKey());
+        for (var e : heldLevels.entrySet()) {
+            String key = e.getKey();
             if (service.enchantGateError(key) != null) continue;
             var j = service.judgeEnchantSell(p.getUniqueId(), key, e.getValue(), e.getValue(), plugin.dayIndex());
             if (!j.ok() || j.qty() <= 0) continue;
             if (manifest.length() > 0) manifest.append(';');
             manifest.append(key).append('=').append(j.qty());
+            judged.put(key, j.qty());
             total += j.total();
-            lines++;
         }
-        if (lines == 0) { p.sendMessage("§eNothing strippable at the book right now."); return; }
-        if (!confirmArmed(p, "esellall", manifest.toString())) {
-            p.sendMessage("§eStrip " + lines + " enchant(s) from the held item for about " + fmt(total) + "? Run /" + label + " again to confirm.");
+        if (judged.isEmpty()) { p.sendMessage("§eNothing strippable at the book right now."); return; }
+        if (!confirmArmed(p, heldOnly ? "esellmax" : "esellall", manifest.toString())) {
+            p.sendMessage("§eStrip " + judged.size() + " enchant(s) from " + scope + " for about " + fmt(total) + "? Run " + echo + " again to confirm.");
             return;
         }
         pending.remove(p.getUniqueId());
         double earned = 0;
         int done = 0;
-        for (String part : manifest.toString().split(";")) {
-            int eq = part.indexOf('=');
-            String key = part.substring(0, eq);
-            int qty = Integer.parseInt(part.substring(eq + 1));
-            org.bukkit.enchantments.Enchantment ench = EnchantItems.resolve(key);
-            ItemStack now = heldItem(p);
-            if (ench == null || now == null) continue;
-            int cur = EnchantItems.levelOf(now, ench);
-            if (cur < qty) continue;
-            EnchantItems.setLevel(now, ench, cur - qty);
-            p.getInventory().setItemInMainHand(now);
-            var out = service.executeEnchantSellMoney(p.getUniqueId(), p.getName(), key, qty, plugin.dayIndex(), System.currentTimeMillis());
+        for (var e : judged.entrySet()) {
+            String key = e.getKey();
+            var ench = byKey.get(key);
+            int remaining = e.getValue();
+            List<int[]> strips = new ArrayList<>(); // [slot, priorLevel] — the restore record
+            for (int slot : slots) {
+                if (remaining <= 0) break;
+                ItemStack it = inv.getItem(slot);
+                if (it == null) continue;
+                int cur = EnchantItems.levelOf(it, ench);
+                if (cur <= 0) continue;
+                int take = Math.min(cur, remaining);
+                EnchantItems.setLevel(it, ench, cur - take);
+                inv.setItem(slot, it);
+                strips.add(new int[]{slot, cur});
+                remaining -= take;
+            }
+            int stripped = e.getValue() - remaining;
+            if (stripped <= 0) continue;
+            var out = service.executeEnchantSellMoney(p.getUniqueId(), p.getName(), key, stripped, plugin.dayIndex(), System.currentTimeMillis());
             if (!out.ok()) {
-                EnchantItems.setLevel(now, ench, cur);
-                p.getInventory().setItemInMainHand(now);
+                for (int i = strips.size() - 1; i >= 0; i--) {
+                    ItemStack it = inv.getItem(strips.get(i)[0]);
+                    if (it == null) continue;
+                    EnchantItems.setLevel(it, ench, strips.get(i)[1]);
+                    inv.setItem(strips.get(i)[0], it);
+                }
                 continue;
             }
             earned += out.total();
@@ -603,7 +842,7 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         switch (name) {
             case "setvalue" -> {
                 if (args.length < 2) { sender.sendMessage("§eUsage: /setvalue <item> <price> (0 clears an override)"); return true; }
-                String key = ItemKeys.keyOf(args[0]);
+                String key = resolveItemKey(args[0]);
                 double price = parseDouble(args[1], -1);
                 if (price < 0) { sender.sendMessage("§cPrice must be a number (0 clears)."); return true; }
                 service.adminSetValue(key, price, System.currentTimeMillis());
@@ -614,42 +853,132 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
             }
             case "setstock" -> {
                 if (args.length < 2) { sender.sendMessage("§eUsage: /setstock <item> <qty>"); return true; }
-                String key = ItemKeys.keyOf(args[0]);
+                String key = resolveItemKey(args[0]);
                 int qty = parseInt(args[1], -1);
                 if (qty < 0) { sender.sendMessage("§cQuantity must be 0 or more."); return true; }
                 service.adminSetStock(key, qty, System.currentTimeMillis());
                 sender.sendMessage("§aBook stock for " + key + " set to " + qty + ".");
                 return true;
             }
+            case "esetvalue" -> {
+                // §M20 (GAP-10): Divinity's enchant price door — the same
+                // book act as /setvalue, aimed at the enchant key.
+                if (args.length < 2) { sender.sendMessage("§eUsage: /esetvalue <enchant> <price> (0 clears an override)"); return true; }
+                String key = MarketService.enchantKeyOf(args[0]);
+                double price = parseDouble(args[1], -1);
+                if (price < 0) { sender.sendMessage("§cPrice must be a number (0 clears)."); return true; }
+                service.adminSetValue(key, price, System.currentTimeMillis());
+                sender.sendMessage(price > 0
+                        ? "§a" + key + " re-anchored at " + fmt(price) + " in the book."
+                        : "§aPrice override for " + key + " cleared.");
+                return true;
+            }
+            case "esetstock" -> {
+                if (args.length < 2) { sender.sendMessage("§eUsage: /esetstock <enchant> <qty>"); return true; }
+                String key = MarketService.enchantKeyOf(args[0]);
+                int qty = parseInt(args[1], -1);
+                if (qty < 0) { sender.sendMessage("§cQuantity must be 0 or more."); return true; }
+                service.adminSetStock(key, qty, System.currentTimeMillis());
+                sender.sendMessage("§aBook stock for " + key + " set to " + qty + ".");
+                return true;
+            }
+            case "banitem", "banenchant" -> {
+                // §M20 (GAP-11): Divinity's ALLOWED toggle. Two-step for
+                // players (the house law); console executes directly.
+                if (args.length < 2) { sender.sendMessage("§eUsage: /" + name + " <" + (name.equals("banitem") ? "item" : "enchant") + "> <true|false>"); return true; }
+                String key = name.equals("banitem") ? resolveItemKey(args[0]) : MarketService.enchantKeyOf(args[0]);
+                Boolean banned = parseBool(args[1]);
+                if (banned == null) { sender.sendMessage("§cBan status must be true or false."); return true; }
+                if (sender instanceof Player sp) {
+                    String detail = name + ":" + key + ":" + banned;
+                    if (!confirmArmed(sp, "adminban", detail)) {
+                        sender.sendMessage("§e" + (banned ? "Ban" : "Unban") + " " + key + "? A banned key keeps its book line but does not trade. Run the command again to confirm.");
+                        return true;
+                    }
+                    pending.remove(sp.getUniqueId());
+                }
+                service.adminSetBanned(key, banned, System.currentTimeMillis());
+                sender.sendMessage("§a" + key + (banned ? " is now BANNED — it does not trade." : " is unbanned — it trades again."));
+                return true;
+            }
+            case "reload", "save" -> {
+                // §M20 (GAP-12): Divinity's typed data doors. Argutus keeps
+                // one book: the market types (materials, enchants, potions,
+                // entities, experience) all name slices of it; config names
+                // the plugin config. Save flushes, reload re-reads.
+                String type = args.length >= 1 ? args[0].toLowerCase(Locale.ROOT) : "";
+                switch (type) {
+                    case "materials", "enchants", "potions", "entities", "experience", "all", "config" -> {}
+                    default -> { sender.sendMessage("§eUsage: /" + name + " <materials|enchants|potions|entities|experience|config|all>"); return true; }
+                }
+                boolean bookSide = !type.equals("config");
+                boolean configSide = type.equals("config") || type.equals("all");
+                if (name.equals("save")) {
+                    if (bookSide) service.saveBook();
+                    if (configSide) plugin.saveConfig();
+                    sender.sendMessage("§aSaved: " + (type.equals("all") ? "market book + config" : type) + ".");
+                } else {
+                    if (bookSide) service.reloadBook();
+                    if (configSide) plugin.reloadMarketConfig();
+                    sender.sendMessage("§aReloaded: " + (type.equals("all") ? "market book + config" : type) + ".");
+                }
+                return true;
+            }
             case "setbal", "editbal", "clearbal" -> {
-                if (args.length < 1) { sender.sendMessage("§eUsage: /" + name + " <player>" + (name.equals("clearbal") ? "" : " <amount>")); return true; }
+                // §M20 (GAP-13): Divinity's shapes — a PLAYER may omit the
+                // target (the act lands on themselves: /editbal <amount>,
+                // /setbal <amount>, bare /clearbal); CONSOLE must name a
+                // target and executes directly (it has no confirm partner).
+                // Player acts keep the house two-step confirm either way.
                 String mode = service.adminBalanceMode();
                 if (mode == null) {
                     sender.sendMessage("§cDivinityEconomy is live and owns balances — use its admin tools. Balance admin here applies in outage (ledger) and forever (promoted) modes.");
                     return true;
                 }
-                OfflinePlayer target = Bukkit.getOfflinePlayer(args[0]);
-                if (target == null || (!target.hasPlayedBefore() && !target.isOnline())) { sender.sendMessage("§cNo such player: " + args[0]); return true; }
+                boolean selfForm = sender instanceof Player
+                        && (name.equals("clearbal") ? args.length == 0 : args.length == 1);
+                OfflinePlayer target;
+                String amountArg;
+                if (selfForm) {
+                    target = (OfflinePlayer) sender;
+                    amountArg = name.equals("clearbal") ? null : args[0];
+                } else {
+                    if (args.length < 1 || (!name.equals("clearbal") && args.length < 2)) {
+                        sender.sendMessage("§eUsage: /" + name + (sender instanceof Player ? " [player]" : " <player>") + (name.equals("clearbal") ? "" : " <amount>"));
+                        return true;
+                    }
+                    target = Bukkit.getOfflinePlayer(args[0]);
+                    if (target == null || (!target.hasPlayedBefore() && !target.isOnline())) { sender.sendMessage("§cNo such player: " + args[0]); return true; }
+                    amountArg = name.equals("clearbal") ? null : args[1];
+                }
                 double current = service.adminBalance(target.getUniqueId());
                 double next = switch (name) {
                     case "clearbal" -> 0.0;
-                    case "setbal" -> args.length >= 2 ? parseDouble(args[1], -1) : -1;
-                    default -> current + (args.length >= 2 ? parseDouble(args[1], Double.NaN) : Double.NaN);
+                    case "setbal" -> parseDouble(amountArg, -1);
+                    default -> current + parseDouble(amountArg, Double.NaN);
                 };
                 if (Double.isNaN(next) || next < 0) { sender.sendMessage("§cAmount must be a number that keeps the balance at 0 or more."); return true; }
-                if (!(sender instanceof Player sp)) { sender.sendMessage("§cBalance admin is player-run (two-step confirm)."); return true; }
-                String detail = name + ":" + target.getUniqueId() + ":" + next;
-                if (!confirmArmed(sp, "adminbal", detail)) {
-                    sender.sendMessage("§eSet " + nameOf(target) + "'s " + mode + " balance from " + fmt(current) + " to " + fmt(next) + "? Run the command again to confirm.");
-                    return true;
+                if (sender instanceof Player sp) {
+                    String detail = name + ":" + target.getUniqueId() + ":" + next;
+                    if (!confirmArmed(sp, "adminbal", detail)) {
+                        sender.sendMessage("§eSet " + nameOf(target) + "'s " + mode + " balance from " + fmt(current) + " to " + fmt(next) + "? Run the command again to confirm.");
+                        return true;
+                    }
+                    pending.remove(sp.getUniqueId());
                 }
-                pending.remove(sp.getUniqueId());
                 boolean ok = service.adminSetBalance(target.getUniqueId(), next, System.currentTimeMillis());
                 sender.sendMessage(ok ? "§a" + nameOf(target) + "'s " + mode + " balance is now " + fmt(next) + "." : "§cThe act failed.");
                 return true;
             }
             default -> { return true; }
         }
+    }
+
+    private static Boolean parseBool(String s) {
+        if (s == null) return null;
+        if (s.equalsIgnoreCase("true")) return Boolean.TRUE;
+        if (s.equalsIgnoreCase("false")) return Boolean.FALSE;
+        return null;
     }
 
     // ------------------------------------------------------------ plumbing
@@ -662,11 +991,30 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         return false;
     }
 
-    private static int heldOf(Player p, Material mat) {
-        int held = 0;
-        for (ItemStack it : p.getInventory().getContents()) if (it != null && it.getType() == mat) held += it.getAmount();
-        return held;
+    /**
+     * Resolve a typed item argument to its book key (§M20 —
+     * GAP-21): the canonical key first (ItemKeys.keyOf, when it
+     * names something real — a material, a variant token this
+     * platform can make, a priced book line, a modded key),
+     * Divinity's alias table second. An alias never shadows a
+     * canonical name.
+     */
+    String resolveItemKey(String arg) {
+        String key = ItemKeys.keyOf(arg);
+        if (isKnownKey(key)) return key;
+        String aliased = aliases.resolveItemKey(arg);
+        return aliased != null ? aliased : key;
     }
+
+    private boolean isKnownKey(String key) {
+        if (key == null || key.isEmpty()) return false;
+        if (ItemKeys.isModdedKey(key)) return true;
+        if (VariantItems.create(key, 1) != null) return true;
+        return service.bookQuote(key) != null;
+    }
+
+    /** The sell rules (§M20) as the host configures them. */
+    SellInspector.Rules rules() { return plugin.sellRules(); }
 
     private static String nameOf(OfflinePlayer p) {
         String n = p.getName();
@@ -689,7 +1037,7 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         String name = command.getName().toLowerCase(Locale.ROOT);
         if (args.length == 1) {
             switch (name) {
-                case "buy", "sell", "value", "information", "setvalue", "setstock" -> {
+                case "buy", "sell", "value", "information", "setvalue", "setstock", "banitem" -> {
                     boolean mirroring = service.state() == MarketService.State.MIRRORING;
                     String pre = args[0].toUpperCase(Locale.ROOT);
                     for (String key : service.store().tradeableKeys()) {
@@ -707,12 +1055,13 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
                         if (key.toUpperCase(Locale.ROOT).startsWith(pre)) { out.add(key); out.add("!" + key); }
                     }
                 }
-                case "ebuy", "esell", "evalue", "einfo" -> {
+                case "ebuy", "esell", "evalue", "einfo", "esetvalue", "esetstock", "banenchant" -> {
                     String pre = args[0].toLowerCase(Locale.ROOT);
                     for (String key : service.knownEnchantKeys()) {
                         String path = MarketService.enchantPathOf(key);
                         if (path.startsWith(pre)) out.add(path);
                     }
+                    if (name.equals("esell") && "max".startsWith(pre)) out.add("max");
                 }
                 case "balance", "sendcash", "setbal", "editbal", "clearbal" -> {
                     for (Player online : Bukkit.getOnlinePlayers()) {
@@ -726,10 +1075,41 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
                         if (key.toUpperCase(Locale.ROOT).startsWith(args[0].toUpperCase(Locale.ROOT))) out.add(key);
                     }
                 }
+                // §M20 (C-6): the amount words complete at amount positions —
+                // for the one-argument doors the amount IS the first argument.
+                case "handbuy", "xpbuy" -> {
+                    if ("max".startsWith(args[0].toLowerCase(Locale.ROOT))) out.add("max");
+                }
+                case "handsell", "xpsell", "handvalue" -> {
+                    for (String w : List.of("max", "all")) if (w.startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(w);
+                }
+                case "reload", "save" -> {
+                    for (String t : List.of("materials", "enchants", "potions", "entities", "experience", "config", "all"))
+                        if (t.startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(t);
+                }
+                case "ehelp" -> {
+                    for (var e : HelpIndex.entries()) if (e.name().startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(e.name());
+                }
                 default -> {}
             }
-        } else if (args.length == 2 && name.equals("listitems")) {
-            for (String o : List.of("name", "price", "stock")) if (o.startsWith(args[1].toLowerCase(Locale.ROOT))) out.add(o);
+        } else if (args.length == 2) {
+            // §M20 (C-6): second-argument positions — the search order
+            // vocabulary, the amount words, the ban booleans.
+            switch (name) {
+                case "listitems" -> {
+                    for (String o : SearchOrder.vocabulary()) if (o.startsWith(args[1].toLowerCase(Locale.ROOT))) out.add(o);
+                }
+                case "buy" -> {
+                    if ("max".startsWith(args[1].toLowerCase(Locale.ROOT))) out.add("max");
+                }
+                case "sell", "esell" -> {
+                    for (String w : List.of("max", "all")) if (w.startsWith(args[1].toLowerCase(Locale.ROOT))) out.add(w);
+                }
+                case "banitem", "banenchant" -> {
+                    for (String b : List.of("true", "false")) if (b.startsWith(args[1].toLowerCase(Locale.ROOT))) out.add(b);
+                }
+                default -> {}
+            }
         }
         return out;
     }
