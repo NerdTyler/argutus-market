@@ -17,7 +17,19 @@ keeps the exact 0.2.0 behaviour: mirroring, outage ledger, and promotion
 if Divinity dies). In standalone mode Divinity is never read at runtime
 and does not need to be installed at all. Every committed act is also
 written to a hash-chained, optionally Nostr-published receipt log, so the
-whole economy can be rebuilt from its receipts and audited. The store
+whole economy can be rebuilt from its receipts and audited.
+
+**This federates the economy.** One Argutus Market is one server's
+economy. Markets that choose to follow one another stop being separate
+economies: their trades pour into one shared demand pool, and every member
+prices from the *combined* trade volume of the whole federation — a
+diamond costs what the federation says it costs, not what one quiet server
+happens to think. There is no central server and no master database: each
+market keeps its own balances, its own players, and its own books at home,
+signs its price feed and trend reports with its own Nostr identity, and
+can walk away to its own book at any time. What travels is prices and
+trade trends — never balances, never player money. Federation here means
+sovereignty pooled by choice: many economies, one market. The store
 decides; the events remember.
 
 ## What it is
