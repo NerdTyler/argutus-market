@@ -45,7 +45,7 @@ public final class MarketRebuild {
         candidate.setReferenceBasis(referenceTable, defaultReferencePrice);
         int applied = 0;
         for (MarketEvent e : stream) {
-            apply(candidate, e, snapshotRetentionDays);
+            applyEvent(candidate, e, snapshotRetentionDays);
             applied++;
         }
         candidate.save();
@@ -53,7 +53,16 @@ public final class MarketRebuild {
         return new Report(applied, chain, List.of(), candidate);
     }
 
-    private static void apply(SharedMarketStore c, MarketEvent e, int retentionDays) {
+    /**
+     * Apply ONE committed event to a store. Public since 0.3.0:
+     * the relay sync engine (§M16) applies remote instances'
+     * events through this same code the rebuild tool uses — one
+     * application semantics for replay and replication alike.
+     * Every apply writes ABSOLUTE resulting state (the §M9
+     * schema), so applying an event twice lands identically:
+     * replication is idempotent by construction.
+     */
+    public static void applyEvent(SharedMarketStore c, MarketEvent e, int retentionDays) {
         Map<String, String> d = e.data();
         switch (e.type()) {
             case MarketEvent.PRICE_SNAPSHOT -> {
@@ -139,6 +148,32 @@ public final class MarketRebuild {
             }
             case MarketEvent.PRICE_OVERRIDE -> c.setPriceOverride(d.get("item"), Double.parseDouble(d.getOrDefault("price", "0")));
             case MarketEvent.STOCK_SET -> c.applyShadow(d.get("item"), Double.parseDouble(d.getOrDefault("qty", "0")));
+            case MarketEvent.DIVINITY_IMPORT -> {
+                // §M16: the import replays as it ran — snapshot,
+                // imported basis, balance book, and (standalone)
+                // live accounts seeded from the imported balances.
+                long day = Long.parseLong(d.getOrDefault("day", "0"));
+                Map<String, SharedMarketStore.PricePoint> pts = new LinkedHashMap<>();
+                EventData.decodePrices(d.getOrDefault("prices", "")).forEach((k, v) ->
+                        pts.put(k, new SharedMarketStore.PricePoint(v[0], v[1], v[2])));
+                if (!pts.isEmpty()) c.recordSnapshot(day, pts, retentionDays);
+                Map<String, Double> basis = new LinkedHashMap<>();
+                EventData.decodePrices(d.getOrDefault("enchants", "")).forEach((k, v) -> { if (v[0] > 0) basis.put(k, v[0]); });
+                if (!basis.isEmpty()) c.setImportedBasis(basis);
+                Map<UUID, Double> balances = EventData.decodeBalances(d.getOrDefault("balances", ""));
+                if (!balances.isEmpty()) {
+                    c.snapshotBalances(balances, e.timestampMillis());
+                    if ("1".equals(d.getOrDefault("standalone", "0"))) {
+                        balances.forEach(c::setLiveBalance);
+                    }
+                }
+                c.markDivinityImported(e.timestampMillis());
+            }
+            case MarketEvent.STANDALONE_START -> {
+                // §M16: the boot seeding, replayed as the live
+                // balances it produced.
+                EventData.decodeBalances(d.getOrDefault("balances", "")).forEach(c::setLiveBalance);
+            }
             default -> { /* unknown types are ignored by the tool, never by the chain verifier */ }
         }
     }

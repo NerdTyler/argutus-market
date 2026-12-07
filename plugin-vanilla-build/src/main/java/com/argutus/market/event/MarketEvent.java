@@ -42,6 +42,17 @@ public record MarketEvent(long seq, String instanceId, long timestampMillis, Str
     public static final String ADMIN_BALANCE = "ADMIN_BALANCE";
     public static final String PRICE_OVERRIDE = "PRICE_OVERRIDE";
     public static final String STOCK_SET = "STOCK_SET";
+    // 0.3.0 (§M16): the decoupling acts.
+    public static final String DIVINITY_IMPORT = "DIVINITY_IMPORT";
+    public static final String STANDALONE_START = "STANDALONE_START";
+    // 0.3.0 (§M17): mail acts — metadata only in the log; mail CONTENT
+    // never rides the receipt stream (it travels NIP-17-wrapped, §M17).
+    public static final String MAIL_SENT = "MAIL_SENT";
+    public static final String MAIL_CLAIM = "MAIL_CLAIM";
+    public static final String MAIL_DELIVERED = "MAIL_DELIVERED";
+    public static final String MAIL_EXPIRED = "MAIL_EXPIRED";
+    public static final String MAIL_FUND_RETURN = "MAIL_FUND_RETURN";
+    public static final String DIRECTORY_UPDATE = "DIRECTORY_UPDATE";
 
     /** The id of an event with these fields: SHA-256 over the canonical form (which embeds prevId — the chain link). */
     public static String computeId(long seq, String instanceId, long timestampMillis, String type,

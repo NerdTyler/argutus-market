@@ -156,8 +156,40 @@ public final class MarketService {
 
     public boolean tradingEnabled() { return tradingEnabled; }
 
-    /** The gate refusal, or null when trading is on. Checked FIRST in every judge/execute/transfer core below. */
-    private String tradingRefusal() { return tradingEnabled ? null : TRADING_OFF_REFUSAL; }
+    /** The gate refusal, or null when trading is on. Checked FIRST in every judge/execute/transfer core below. A provider conflict (§M16) outranks the mirror gate: its message names the actual problem. */
+    private String tradingRefusal() {
+        if (providerBlockRefusal != null) return providerBlockRefusal;
+        return tradingEnabled ? null : TRADING_OFF_REFUSAL;
+    }
+
+    // ------------------------------------------------------------ standalone mode + the provider conflict (§M16)
+
+    private boolean standaloneMode;
+    private String providerBlockRefusal;
+
+    /**
+     * STANDALONE MODE (config market.economy-mode, 0.3.0): the
+     * market IS the economy from boot — no Divinity liveness, no
+     * mirroring passes, no outage clock, no promotion threshold.
+     * The state pins to PROMOTED (the live book is the economy's
+     * book; the Vault face serves it) and the host registers the
+     * provider through the lifecycle hook at startup. Divinity
+     * survives only as the one-time import's source.
+     */
+    public void setStandaloneMode(boolean standalone) { this.standaloneMode = standalone; }
+
+    public boolean standaloneMode() { return standaloneMode; }
+
+    /**
+     * The provider conflict (§M16): standalone mode with another
+     * Vault economy registered and no take-over ordered. The
+     * market stays read-only — every trade refuses with this
+     * text — rather than hijacking the registration or (worse)
+     * trading against a book that isn't the economy's.
+     */
+    public void setProviderBlocked(String refusal) { this.providerBlockRefusal = refusal; }
+
+    public boolean providerBlocked() { return providerBlockRefusal != null; }
 
     public boolean economyLive() { return economy.marketLive(); }
 
@@ -170,6 +202,27 @@ public final class MarketService {
     /** Decide the opening state once, at enable. */
     public void onStartup(long nowMillis) {
         store.reloadBookIfChanged();
+        if (standaloneMode) {
+            // §M16: the market is the economy from boot. Known
+            // balances (the import, or the mirroring era's books)
+            // become live accounts; the provider registration is
+            // the host's side of the hook (subject to its
+            // conflict decision — a blocked market still opens
+            // read-only rather than not at all).
+            int seeded = store.seedStandaloneAccounts();
+            state = State.PROMOTED;
+            hook.onPromoted();
+            if (seeded > 0) {
+                emit(MarketEvent.STANDALONE_START, data(
+                        "seeded", String.valueOf(seeded),
+                        "balances", EventData.encodeBalances(store.liveBalances())), nowMillis);
+            }
+            logger.warning("ArgutusMarket: STANDALONE mode — this plugin is the economy ("
+                    + store.liveBalances().size() + " live accounts"
+                    + (seeded > 0 ? ", " + seeded + " seeded from the balance book" : "")
+                    + "). DivinityEconomy is not consulted; it survives only as the one-time import's source.");
+            return;
+        }
         if (store.promoted()) {
             // Sticky across restarts: a promoted market re-promotes on
             // enable even if Divinity is standing right there.
@@ -194,6 +247,7 @@ public final class MarketService {
     /** The per-tick transition pass. Cross-instance first: the shared book's promoted flag binds both doors. */
     public void evaluate(long nowMillis) {
         store.reloadBookIfChanged();
+        if (standaloneMode) return; // §M16: no lifecycle to evaluate — the market is the economy, permanently
         if (store.promoted() && state != State.PROMOTED) {
             state = State.PROMOTED;
             hook.onPromoted();
@@ -260,6 +314,7 @@ public final class MarketService {
      * PROMOTED — no split-brain money, ever.
      */
     public HandbackResult handback(long nowMillis) {
+        if (standaloneMode) return new HandbackResult(false, "Standalone mode: there is no DivinityEconomy to hand the economy back to — this market IS the economy by configuration. Handback exists only in legacy-mirror mode.", 0);
         if (state != State.PROMOTED) return new HandbackResult(false, "The market is not in forever mode — nothing to hand back.", 0);
         if (!economy.marketLive()) return new HandbackResult(false, "DivinityEconomy is not live — there is nothing to hand the economy back to. Handback refused; forever mode continues.", 0);
         hook.onHandback(); // Vault resolves to Divinity from here
@@ -286,6 +341,96 @@ public final class MarketService {
         emit(MarketEvent.HANDBACK, data("balances", EventData.encodeBalances(resulting)), nowMillis);
         logger.warning("ArgutusMarket: HANDBACK complete — " + transferred.size() + " player balances transferred into DivinityEconomy; MIRRORING resumed.");
         return new HandbackResult(true, "Handback complete: " + transferred.size() + " player balances now stand in DivinityEconomy, and the market mirrors it again.", transferred.size());
+    }
+
+    // ------------------------------------------------------------ the one-time Divinity import (§M16)
+
+    public record ImportResult(boolean ok, String refusal, int priceEntries, int enchantEntries,
+                               int balances, boolean balancesRead) {
+        static ImportResult refuse(String why) { return new ImportResult(false, why, 0, 0, 0, false); }
+    }
+
+    /**
+     * `/market import divinity` (§M16): the ONLY Divinity read
+     * left in standalone mode, and a deliberate admin act — never
+     * a tick, never a sweep. It reads Divinity's tables and
+     * userdata ONCE through the source seam and seeds the
+     * Argutus books from them:
+     *
+     *   materials → a price snapshot for today (the book's
+     *     vanilla basis — at seed, book quotes EQUAL Divinity's
+     *     table quotes, the import-fidelity rule);
+     *   enchants → the persisted imported basis (the reference
+     *     class's Divinity leg);
+     *   userdata balances → the balance book, to the cent; in
+     *     standalone mode they also become live accounts at
+     *     once (Argutus owns the money from the import on).
+     *
+     * IDEMPOTENCE: an import over a book that already holds
+     * player money (a balance book or live accounts) refuses —
+     * re-running must never silently overwrite balances that
+     * trading may have moved since. `force` is the operator's
+     * explicit override; a forced import re-seeds from Divinity
+     * wholesale. The import is event-logged with its full
+     * payload, so the rebuild tool replays it exactly.
+     */
+    public ImportResult importDivinity(com.argutus.market.economy.DivinityDataSource source,
+                                       boolean force, long day, long nowMillis) {
+        if (!force && (store.hasBalanceBook() || !store.liveBalances().isEmpty())) {
+            return ImportResult.refuse("The books already hold player balances (an earlier import, live accounts, or the mirroring era's sweeps) — re-running the import would overwrite money that may have moved since. Run /market import divinity force if overwriting from Divinity is really intended.");
+        }
+        Map<String, EconomyPort.LiveEntry> materials;
+        Map<String, EconomyPort.LiveEntry> enchants;
+        Map<UUID, Double> balances;
+        boolean balancesRead;
+        try {
+            materials = source.materials();
+            enchants = source.enchants();
+            balances = source.balances();
+            balancesRead = source.balancesReadable();
+        } catch (RuntimeException unreadable) {
+            return ImportResult.refuse("DivinityEconomy's data could not be read (" + unreadable.getMessage() + ") — nothing was imported.");
+        }
+        if (materials.isEmpty() && enchants.isEmpty() && balances.isEmpty()) {
+            return ImportResult.refuse("Nothing readable was found in DivinityEconomy's data (no priced materials, no priced enchants, no readable userdata balances) — nothing was imported.");
+        }
+        if (!materials.isEmpty()) {
+            Map<String, SharedMarketStore.PricePoint> pts = new LinkedHashMap<>();
+            materials.forEach((k, v) -> pts.put(k, new SharedMarketStore.PricePoint(v.price(), v.quantity(), v.elasticity())));
+            store.recordSnapshot(day, pts, settings.snapshotRetentionDays());
+        }
+        if (!enchants.isEmpty()) {
+            Map<String, Double> basis = new LinkedHashMap<>();
+            enchants.forEach((k, v) -> { if (v.price() > 0) basis.put(k, v.price()); });
+            store.setImportedBasis(basis);
+        }
+        if (!balances.isEmpty()) {
+            store.snapshotBalances(balances, nowMillis);
+            if (standaloneMode) {
+                // Argutus owns the money from the import on: the
+                // imported balances ARE the live balances.
+                balances.forEach((id, v) -> { if (id != null && v != null) store.setLiveBalance(id, v); });
+            }
+        }
+        store.markDivinityImported(nowMillis);
+        store.save();
+        Map<String, double[]> encPrices = new LinkedHashMap<>();
+        materials.forEach((k, v) -> encPrices.put(k, new double[]{v.price(), v.quantity(), v.elasticity()}));
+        Map<String, double[]> encEnchants = new LinkedHashMap<>();
+        enchants.forEach((k, v) -> encEnchants.put(k, new double[]{v.price(), v.quantity(), v.elasticity()}));
+        emit(MarketEvent.DIVINITY_IMPORT, data(
+                "day", String.valueOf(day),
+                "prices", EventData.encodePrices(encPrices),
+                "enchants", EventData.encodePrices(encEnchants),
+                "balances", EventData.encodeBalances(balances),
+                "balances-read", balancesRead ? "1" : "0",
+                "standalone", standaloneMode ? "1" : "0",
+                "forced", force ? "1" : "0"), nowMillis);
+        logger.warning("ArgutusMarket: Divinity import complete — " + materials.size() + " item prices, "
+                + enchants.size() + " enchant prices, " + balances.size() + " player balances"
+                + (balancesRead ? "" : " (userdata balances were NOT readable — prices only)")
+                + (force ? " [forced]" : "") + ". DivinityEconomy is not read again unless an admin imports again.");
+        return new ImportResult(true, null, materials.size(), enchants.size(), balances.size(), balancesRead);
     }
 
     // ------------------------------------------------------------ doors and quotes

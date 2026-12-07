@@ -76,6 +76,26 @@ public final class WebSocketTransport implements NostrTransport {
     }
 
     @Override
+    public List<String> fetchSince(int kind, List<String> authors, long sinceSeconds, int limit) {
+        List<String> out = new CopyOnWriteArrayList<>();
+        for (String relay : relays) {
+            StringBuilder filter = new StringBuilder("{\"kinds\":[").append(kind)
+                    .append("],\"since\":").append(sinceSeconds).append(",\"limit\":").append(limit);
+            if (authors != null && !authors.isEmpty()) {
+                filter.append(",\"authors\":[");
+                for (int i = 0; i < authors.size(); i++) {
+                    if (i > 0) filter.append(',');
+                    filter.append('"').append(authors.get(i)).append('"');
+                }
+                filter.append(']');
+            }
+            filter.append('}');
+            fetchWithFilter(relay, filter.toString(), out);
+        }
+        return new ArrayList<>(out);
+    }
+
+    @Override
     public List<String> fetchGiftWraps(String recipientPubkeyHex, int limit) {
         List<String> out = new CopyOnWriteArrayList<>();
         String filter = "{\"kinds\":[1059],\"#p\":[\"" + recipientPubkeyHex + "\"],\"limit\":" + limit + "}";

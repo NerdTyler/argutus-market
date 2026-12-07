@@ -1,5 +1,6 @@
 package com.argutus.market.event.nostr;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -17,6 +18,22 @@ public interface NostrTransport {
 
     /** Fetch stored events of a kind, optionally restricted to authors (hex pubkeys). Returns raw event JSON strings. Never throws. */
     List<String> fetch(int kind, List<String> authors, int limit);
+
+    /**
+     * Fetch events of a kind by authors created at or after
+     * {@code sinceSeconds} (NIP-01 `since`) — the relay sync
+     * engine's backfill window (§M16). The default fetches and
+     * filters client-side; transports that speak to real relays
+     * push the bound into the filter.
+     */
+    default List<String> fetchSince(int kind, List<String> authors, long sinceSeconds, int limit) {
+        List<String> out = new ArrayList<>();
+        for (String json : fetch(kind, authors, limit)) {
+            NostrEvents.SignedEvent e = NostrEvents.parse(json);
+            if (e != null && e.createdAt() >= sinceSeconds) out.add(json);
+        }
+        return out;
+    }
 
     /** Fetch NIP-17 gift wraps (kind 1059) addressed to a pubkey. Returns raw event JSON strings. Never throws. */
     default List<String> fetchGiftWraps(String recipientPubkeyHex, int limit) {
