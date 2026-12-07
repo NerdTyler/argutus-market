@@ -725,3 +725,49 @@ the unspent remainder returns to the sender when the mail is
 fully claimed (with the completing act) or expires — every
 movement through the event log under the mail's claim
 identity, exactly-once and replay-safe like the rest of mail.
+
+## §M18 Early Vault registration (0.3.1)
+
+The bug (live, 2026-12-06): with DivinityEconomy removed,
+ArgutusCompanies and ArgutusFactions disabled themselves at
+enable on both servers — "Vault economy provider not found —
+cannot run money systems. Disabling." In 0.3.0 the market
+registered its Vault economy during onEnable, and dependents
+enabling in the same window checked the ServicesManager
+before that registration landed; with Divinity gone there
+was no earlier provider to mask the race. The fix is in the
+market, in two parts:
+
+**Load order.** plugin.yml declares
+`loadbefore: [ArgutusCompanies, ArgutusFactions]`, so this
+plugin loads (and enables) ahead of the two dependents
+whose enable-time check hard-fails without a provider.
+
+**Registration at load.** In standalone mode the provider
+decision (§M16: REGISTER / TAKEOVER at Highest only with
+`market.take-over-economy: true` / BLOCKED) is made during
+**onLoad**, and a REGISTER or TAKEOVER outcome registers the
+Vault economy in the same breath — before any plugin's
+onEnable runs. The store and the Vault face (PromotedEconomy,
+backed by a StandaloneEconomyPort over that store) are
+constructed in onLoad: data-folder reads are legal there,
+and the face delegates to the loaded store and nothing else,
+so a call arriving between load and enable is served from
+the book — fail-safe, never an NPE from a half-built plugin.
+onEnable detects the landed registration through the
+EarlyRegistration bookkeeping (the pure record of the
+load-time decision) and does NOT register again: the
+startup promotion hook stands down with a log line, and
+`/market status` states that the provider registered during
+onLoad. A handback unregisters and frees the bookkeeping,
+so a later promotion may register again. In legacy-mirror
+mode onLoad registers NOTHING — Divinity remains the
+provider, the decision is NOT_APPLICABLE, and onEnable
+behaves exactly as in 0.3.0.
+
+Honest seam: the load-time decision sees the providers
+registered by other plugins' onLoad (in the house fleet,
+only this market registers then). A foreign economy that
+registers later, at enable, at a higher service priority
+can still displace this one — the same exposure 0.3.0 had;
+the BLOCKED posture governs what is visible at load.
