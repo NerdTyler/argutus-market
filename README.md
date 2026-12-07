@@ -112,6 +112,18 @@ inflating or inconsistent members are de-weighted, quarantined, and
 finally auto-revoked into the hub's denylist. The operator can revoke,
 reinstate, force a weight, or lift a quarantine at any time.
 
+## Acknowledgments
+
+Argutus Market stands on DivinityEconomy's shoulders, and it says so
+plainly: **thank you, DivinityEconomy.** The market model, the price-book
+behaviour, and the player command set this plugin grows from were
+DivinityEconomy's first — it ran the economy on the servers Argutus Market
+was built for, and it ran it well. The credit for the idea and the basis
+belongs to DivinityEconomy and its author. What Argutus Market adds on top
+— the Nostr price feed and federation, the signed receipt log, the
+cross-server mail — is built in gratitude on that foundation, not in
+replacement of its memory.
+
 ## Commands
 
 Players keep their muscle memory. Argutus registers the **DivinityEconomy
