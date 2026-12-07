@@ -1,11 +1,16 @@
 name: ArgutusMarket
-version: 0.3.0
+version: 0.3.1
 main: com.argutus.market.ArgutusMarket
 api-version: '1.21'
 author: Gord (for Argutus Gaming)
 description: ArgutusMarket - the market layer standalone. Its own price book and economy (standalone by default since 0.3.0), cross-server by Nostr relay sync, with cross-server mail. DivinityEconomy is an optional one-time import source and legacy-mirror source only - never a runtime dependency.
 depend: [Vault]
 softdepend: [DivinityEconomy]
+# §M18 (0.3.1): this plugin registers its Vault economy during
+# onLoad in standalone mode; loadbefore makes it explicit that
+# ArgutusCompanies and ArgutusFactions load (and enable) after
+# it, so their enable-time provider check always finds one.
+loadbefore: [ArgutusCompanies, ArgutusFactions]
 commands:
   backupmarket:
     description: The backup market - prices and trading against the Divinity price book (the primary command; identical to the ArgutusNPCs built-in). With no args it opens the market hub GUI.

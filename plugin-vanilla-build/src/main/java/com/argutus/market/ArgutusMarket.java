@@ -5,6 +5,7 @@ import com.argutus.market.command.MarketCommands;
 import com.argutus.market.economy.DivinityBookExport;
 import com.argutus.market.economy.DivinityEconomyPort;
 import com.argutus.market.economy.DivinityFiles;
+import com.argutus.market.economy.EarlyRegistration;
 import com.argutus.market.economy.EconomyPort;
 import com.argutus.market.economy.PromotedEconomy;
 import com.argutus.market.economy.ProviderDecision;
@@ -60,7 +61,10 @@ import java.util.concurrent.TimeUnit;
  * DivinityEconomy reduced to a one-time import source /
  * legacy-mirror source. In legacy-mirror mode the 0.2.0
  * lifecycle still applies — mirror Divinity, and outlive it
- * permanently if it dies (§M7).
+ * permanently if it dies (§M7). Since 0.3.1 (§M18) the
+ * standalone Vault economy registers during onLoad, before
+ * any plugin enables, so dependents that hard-check for a
+ * provider at their own enable always find one.
  *
  * This class is only wiring: the store, the economy port for
  * the configured mode, the service, the commands, the periodic
@@ -81,6 +85,8 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
     private boolean providerArmed = true;
     /** A deliberate take-over registers at Highest so the foreign provider is actually displaced. */
     private boolean takeoverPriority;
+    /** 0.3.1 (§M18): the onLoad early-registration bookkeeping — carries the load-time provider decision across the load → enable boundary and guards against double registration. Inactive in legacy-mirror mode. */
+    private EarlyRegistration earlyRegistration;
     private FileEventLog fileEventLog;
     private RelaySyncEngine syncEngine;
     private DivinityBookExport divinityExport;
@@ -104,6 +110,75 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
     /** The last enchant table Divinity published (§M15): kept so an outage keeps its basis instead of falling back to scrap. */
     private Map<String, EconomyPort.LiveEntry> lastEnchantTable = Map.of();
 
+    /**
+     * EARLY REGISTRATION (§M18, 0.3.1): in standalone mode the
+     * Vault economy registers HERE, during load — before ANY
+     * plugin's onEnable runs. Dependents that check the
+     * ServicesManager at their own enable (ArgutusCompanies
+     * and ArgutusFactions hard-disable when no provider
+     * exists — the outage this fixes) therefore always find
+     * one; plugin.yml's loadbefore makes the ordering
+     * explicit. Data-folder reads are legal during onLoad, so
+     * the store and the Vault face are constructed now: a call
+     * arriving between load and enable is served from the
+     * loaded book by PromotedEconomy, which delegates to the
+     * store and nothing else — fail-safe, never an NPE from a
+     * half-built plugin. Legacy-mirror mode registers NOTHING
+     * here: Divinity remains the provider and onEnable
+     * behaves exactly as in 0.3.0.
+     */
+    @Override
+    public void onLoad() {
+        standaloneMode = !"legacy-mirror".equalsIgnoreCase(
+                getConfig().getString("market.economy-mode", "standalone"));
+        earlyRegistration = EarlyRegistration.atLoad(standaloneMode,
+                getConfig().getBoolean("market.take-over-economy", false),
+                existingEconomyName());
+        if (!earlyRegistration.active()) return;
+        store = new SharedMarketStore(resolveSharedDir());
+        store.load();
+        economy = new StandaloneEconomyPort(store);
+        promotedEconomy = new PromotedEconomy(store,
+                getConfig().getString("economy.currency-name-singular", "coin"),
+                getConfig().getString("economy.currency-name-plural", "coins"));
+        var decision = earlyRegistration.decision();
+        switch (decision.outcome()) {
+            case REGISTER -> {
+                registerVaultEconomy(ServicePriority.High);
+                getLogger().info("ArgutusMarket: standalone mode — registered as the Vault economy provider during onLoad (§M18), before any plugin enables, so dependents enabling after this plugin always find a provider.");
+            }
+            case TAKEOVER -> {
+                takeoverPriority = true;
+                registerVaultEconomy(ServicePriority.Highest);
+                getLogger().warning("ArgutusMarket: standalone TAKE-OVER — " + decision.foreignProvider()
+                        + " is registered as the Vault economy and market.take-over-economy is set, so this market registers OVER it (highest priority) during onLoad (§M18). This is the deliberate migration posture.");
+            }
+            case BLOCKED -> getLogger().warning("ArgutusMarket: standalone mode but " + decision.foreignProvider()
+                    + " is the registered Vault economy and market.take-over-economy is NOT set — no provider will be registered; this market opens READ-ONLY at enable until the operator resolves the conflict.");
+            case NOT_APPLICABLE -> { /* standalone only — unreachable here */ }
+        }
+    }
+
+    /** The shared store's directory: config shared-store.path, absolute or relative to the data folder. */
+    private File resolveSharedDir() {
+        String sharedPath = getConfig().getString("shared-store.path", "shared");
+        File sharedDir = new File(sharedPath);
+        if (!sharedDir.isAbsolute()) sharedDir = new File(getDataFolder(), sharedPath);
+        return sharedDir;
+    }
+
+    /**
+     * The one Vault registration call (§M18): used by the
+     * onLoad early path and by the enable-time promotion hook.
+     * The EarlyRegistration bookkeeping is marked here, in the
+     * same breath as the registration itself, so the two paths
+     * can never both fire.
+     */
+    private void registerVaultEconomy(ServicePriority priority) {
+        Bukkit.getServicesManager().register(Economy.class, promotedEconomy, this, priority);
+        if (earlyRegistration != null) earlyRegistration.markRegistered();
+    }
+
     @Override
     public void onEnable() {
         saveDefaultConfig();
@@ -114,11 +189,12 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
             catch (RuntimeException bad) { getLogger().warning("ArgutusMarket: bad day-zone '" + zoneName + "' — using the server default zone."); }
         }
 
-        String sharedPath = getConfig().getString("shared-store.path", "shared");
-        File sharedDir = new File(sharedPath);
-        if (!sharedDir.isAbsolute()) sharedDir = new File(getDataFolder(), sharedPath);
-        store = new SharedMarketStore(sharedDir);
-        store.load();
+        File sharedDir = resolveSharedDir();
+        if (store == null) {
+            // Legacy-mirror mode (standalone built its store during onLoad, §M18).
+            store = new SharedMarketStore(sharedDir);
+            store.load();
+        }
         refreshReferenceBasis();
 
         nostrExecutor = Executors.newSingleThreadExecutor(r -> {
@@ -134,7 +210,10 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         // wiring for deployments that have not migrated yet.
         standaloneMode = !"legacy-mirror".equalsIgnoreCase(
                 getConfig().getString("market.economy-mode", "standalone"));
-        economy = standaloneMode ? new StandaloneEconomyPort(store) : new DivinityEconomyPort(this);
+        if (economy == null) {
+            // Standalone built its port during onLoad (§M18); legacy-mirror builds here, as in 0.3.0.
+            economy = standaloneMode ? new StandaloneEconomyPort(store) : new DivinityEconomyPort(this);
+        }
         var settings = new MarketService.Settings(
                 getConfig().getDouble("backup-market.daily-sell-cap", 400),
                 getConfig().getInt("backup-market.max-qty", 640),
@@ -167,13 +246,25 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         service.setStandaloneMode(standaloneMode);
         if (standaloneMode) {
             boolean takeOver = getConfig().getBoolean("market.take-over-economy", false);
-            var decision = ProviderDecision.decide(true, takeOver, existingEconomyName(), "ArgutusMarket");
+            // §M18: the decision was made during onLoad and is
+            // reused verbatim — re-deciding here would see this
+            // market's own early registration and lose the
+            // take-over / blocked facts. The fresh decide is
+            // only a fallback for a host that skipped onLoad.
+            var decision = (earlyRegistration != null && earlyRegistration.active())
+                    ? earlyRegistration.decision()
+                    : ProviderDecision.decide(true, takeOver, existingEconomyName(), "ArgutusMarket");
+            boolean registeredAtLoad = earlyRegistration != null && earlyRegistration.registered();
             switch (decision.outcome()) {
-                case REGISTER -> getLogger().info("ArgutusMarket: standalone mode — no foreign Vault economy registered; this market will register as the economy.");
+                case REGISTER -> getLogger().info(registeredAtLoad
+                        ? "ArgutusMarket: standalone mode — this market registered as the Vault economy during onLoad (§M18)."
+                        : "ArgutusMarket: standalone mode — no foreign Vault economy registered; this market will register as the economy.");
                 case TAKEOVER -> {
                     takeoverPriority = true;
-                    getLogger().warning("ArgutusMarket: standalone TAKE-OVER — " + decision.foreignProvider()
-                            + " is registered as the Vault economy and market.take-over-economy is set, so this market registers OVER it (highest priority). This is the deliberate migration posture.");
+                    if (!registeredAtLoad) {
+                        getLogger().warning("ArgutusMarket: standalone TAKE-OVER — " + decision.foreignProvider()
+                                + " is registered as the Vault economy and market.take-over-economy is set, so this market registers OVER it (highest priority). This is the deliberate migration posture.");
+                    }
                 }
                 case BLOCKED -> {
                     providerArmed = false;
@@ -589,7 +680,8 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
     public String economyModeLine() {
         if (!standaloneMode) return "legacy-mirror (0.2.0 behaviour — DivinityEconomy is the live economy source)";
         if (!providerArmed) return "standalone — READ-ONLY (Vault provider conflict; market.take-over-economy is not set)";
-        return "standalone (this market is the economy" + (takeoverPriority ? ", by take-over" : "") + ")";
+        return "standalone (this market is the economy" + (takeoverPriority ? ", by take-over" : "")
+                + (earlyRegistration != null && earlyRegistration.registered() ? "; provider registered during onLoad (§M18)" : "") + ")";
     }
 
     /** The sync line for /market status (§M16): transport, cursor height, and the peers this instance has heard announce themselves. */
@@ -846,13 +938,19 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
             getLogger().severe("ArgutusMarket: NOT registering as the Vault economy — the standalone provider decision blocked it (foreign provider, no take-over). The market stays read-only.");
             return;
         }
+        if (earlyRegistration != null && earlyRegistration.registered()) {
+            // §M18: standalone registered during onLoad, before
+            // this hook's startup promotion — registering again
+            // would double the registration. The provider is up.
+            getLogger().info("ArgutusMarket: the Vault economy provider was already registered during onLoad (§M18) — the startup promotion hook does not register again.");
+            return;
+        }
         if (promotedEconomy == null) {
             promotedEconomy = new PromotedEconomy(store,
                     getConfig().getString("economy.currency-name-singular", "coin"),
                     getConfig().getString("economy.currency-name-plural", "coins"));
         }
-        Bukkit.getServicesManager().register(Economy.class, promotedEconomy, this,
-                takeoverPriority ? ServicePriority.Highest : ServicePriority.High);
+        registerVaultEconomy(takeoverPriority ? ServicePriority.Highest : ServicePriority.High);
         getLogger().warning("ArgutusMarket: registered as the Vault economy provider"
                 + (standaloneMode ? " (standalone mode" + (takeoverPriority ? ", take-over" : "") + ")." : " (forever mode)."));
     }
@@ -861,5 +959,6 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         if (promotedEconomy != null) {
             Bukkit.getServicesManager().unregister(Economy.class, promotedEconomy);
         }
+        if (earlyRegistration != null) earlyRegistration.markUnregistered();
     }
 }
