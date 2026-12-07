@@ -96,6 +96,11 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        // The registry scan (§M21): an admin tool that answers for
+        // console as well as players, in every lifecycle state —
+        // seeding the book is bookkeeping, not a trade, so the
+        // door gate below does not apply to it.
+        if (args.length >= 1 && args[0].equalsIgnoreCase("scan")) { scan(sender, label); return true; }
         if (!(sender instanceof Player p)) {
             sender.sendMessage("§cThe market is player-only.");
             return true;
@@ -191,6 +196,27 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
             }
             default -> p.sendMessage("§eUsage: /" + label + " federation <revoke|unrevoke|reinstate|weight|lift> <npub> [value]");
         }
+    }
+
+    /** /market scan (§M21) — the modded-item registry scan, on demand: every non-vanilla item the book does not carry is seeded at the configured seed price. Admin, player or console; idempotent — a run with nothing to add says so and changes nothing. */
+    private void scan(CommandSender sender, String label) {
+        if (!sender.hasPermission("argutusmarket.admin")) { sender.sendMessage("§cThe modded-item scan is an admin tool."); return; }
+        String actor = sender instanceof Player p ? p.getName() : "CONSOLE";
+        var res = plugin.runModdedScan(actor);
+        if (res.added() <= 0) {
+            sender.sendMessage("§7Modded-item scan: nothing to add — every non-vanilla registry item is already in the book (or banned).");
+            return;
+        }
+        sender.sendMessage("§aModded-item scan: §f" + res.added() + "§a new item(s) added to the book at seed price §f" + fmt(res.seedPrice()) + "§a.");
+        var keys = res.addedKeys();
+        StringBuilder sb = new StringBuilder("§7Added: ");
+        int shown = Math.min(10, keys.size());
+        for (int i = 0; i < shown; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(keys.get(i));
+        }
+        if (keys.size() > shown) sb.append(", and ").append(keys.size() - shown).append(" more");
+        sender.sendMessage(sb.toString());
     }
 
     /** /market rebuild [promote] — the §M9 admin tool. Ungated: recovery tooling must answer in every state. Two-step, like everything that moves state. */
@@ -432,7 +458,7 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         List<String> out = new ArrayList<>();
         if (args.length == 1) {
-            for (String s : List.of("balance", "status", "price", "buy", "sell", "gui", "handback", "rebuild", "import", "mail", "linknpub", "unlinknpub"))
+            for (String s : List.of("balance", "status", "price", "buy", "sell", "gui", "handback", "rebuild", "import", "scan", "mail", "linknpub", "unlinknpub"))
                 if (s.startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(s);
         } else if (args.length == 2 && args[0].equalsIgnoreCase("rebuild")) {
             if ("promote".startsWith(args[1].toLowerCase(Locale.ROOT))) out.add("promote");

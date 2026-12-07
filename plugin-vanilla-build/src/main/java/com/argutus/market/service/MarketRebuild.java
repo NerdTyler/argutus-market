@@ -149,6 +149,15 @@ public final class MarketRebuild {
             case MarketEvent.PRICE_OVERRIDE -> c.setPriceOverride(d.get("item"), Double.parseDouble(d.getOrDefault("price", "0")));
             case MarketEvent.STOCK_SET -> c.applyShadow(d.get("item"), Double.parseDouble(d.getOrDefault("qty", "0")));
             case MarketEvent.BAN_SET -> c.setBanned(d.get("item"), "1".equals(d.getOrDefault("banned", "0")));
+            case MarketEvent.MODDED_SCAN -> {
+                // §M21: the registry scan's seeds replay as they
+                // landed — putIfAbsent in the store, so a replay
+                // (or the sister instance's own scan of the same
+                // registry) can never overwrite a price.
+                Map<String, Double> seed = new LinkedHashMap<>();
+                EventData.decodePrices(d.getOrDefault("entries", "")).forEach((k, v) -> { if (v[0] > 0) seed.put(k, v[0]); });
+                c.addScannedEntries(seed);
+            }
             case MarketEvent.DIVINITY_IMPORT -> {
                 // §M16: the import replays as it ran — snapshot,
                 // imported basis, balance book, and (standalone)

@@ -925,6 +925,64 @@ public final class MarketService {
     /** /reload (§M20): re-read the book from disk — the other instance's (or an operator's) writes become this instance's truth. */
     public void reloadBook() { store.load(); }
 
+    // ------------------------------------------------------------ the modded-item registry scan (§M21)
+
+    /** One scan run's outcome: how many entries landed, exactly which keys, and the seed price they landed at. */
+    public record ScanResult(int added, java.util.List<String> addedKeys, double seedPrice) {}
+
+    /**
+     * THE MODDED-ITEM REGISTRY SCAN (§M21, 0.4.1 — Tyler's
+     * order): the book was seeded from DivinityEconomy's
+     * vanilla tables, so modded items (the hybrid server's
+     * whole mod list) start with no book entry. The host walks
+     * the server's item registry and hands the keys here; the
+     * pure seam (ModScanMath) decides which are missing —
+     * non-vanilla, not already priced, not banned, not a
+     * variant-token duplicate — and each missing key is seeded
+     * into the book's scanned basis at {@code seedPrice}
+     * (config market.modded-seed-price, the §51.7 scrap
+     * precedent), carrying the reference book's standard seed
+     * stock (100) and elasticity (0.5), so from the seed on the
+     * entry trades and drifts exactly like a reference entry.
+     *
+     * NEVER OVERWRITES: a key with any existing price — table,
+     * import, earlier scan, an admin's override — is not in
+     * the seam's output, and the store's putIfAbsent is the
+     * second lock on the same door. IDEMPOTENT: a second run
+     * finds every key already in the book and adds nothing.
+     *
+     * A run that adds entries is a committed act: the store
+     * saves and ONE hash-chained MODDED_SCAN event is written
+     * (actor, added count, seed price, and the entries table
+     * the rebuild replays). A run that adds nothing commits
+     * nothing and writes no event — the log remembers acts,
+     * not no-ops. A non-positive seed price falls back to 1.0:
+     * a scan must never seed a worthless entry.
+     */
+    public ScanResult scanModdedItems(String actor, java.util.Collection<String> registryKeys, double seedPrice, long nowMillis) {
+        store.reloadBookIfChanged();
+        double seed = seedPrice > 0 ? seedPrice : 1.0;
+        java.util.List<String> toAdd = com.argutus.market.logic.ModScanMath.keysToAdd(
+                registryKeys, new java.util.HashSet<>(store.tradeableKeys()), store.bannedKeys());
+        if (toAdd.isEmpty()) return new ScanResult(0, java.util.List.of(), seed);
+        Map<String, Double> entries = new LinkedHashMap<>();
+        toAdd.forEach(k -> entries.put(k, seed));
+        java.util.List<String> landed = store.addScannedEntries(entries);
+        if (landed.isEmpty()) return new ScanResult(0, java.util.List.of(), seed);
+        store.save();
+        Map<String, double[]> enc = new LinkedHashMap<>();
+        landed.forEach(k -> enc.put(k, new double[]{seed,
+                SharedMarketStore.REFERENCE_SEED_QTY, SharedMarketStore.REFERENCE_ELASTICITY}));
+        emit(MarketEvent.MODDED_SCAN, data(
+                "actor", actor == null ? "" : actor,
+                "added", String.valueOf(landed.size()),
+                "seed", EventData.num(seed),
+                "entries", EventData.encodePrices(enc)), nowMillis);
+        logger.info("ArgutusMarket: modded-item scan by " + (actor == null ? "?" : actor)
+                + " — " + landed.size() + " new item(s) seeded into the book at " + seed + ".");
+        return new ScanResult(landed.size(), java.util.List.copyOf(landed), seed);
+    }
+
     // ------------------------------------------------------------ the XP market (§M12)
 
     /** The reserved synthetic key experience trades under — internal, never an item, never in item surfaces. */

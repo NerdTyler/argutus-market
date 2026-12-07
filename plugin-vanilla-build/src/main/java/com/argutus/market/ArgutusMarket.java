@@ -40,6 +40,7 @@ import com.argutus.market.sync.RelaySyncEngine;
 import com.argutus.market.sync.SyncCursor;
 import net.milkbowl.vault.economy.Economy;
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
@@ -290,6 +291,28 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         }
         service.onStartup(System.currentTimeMillis());
 
+        // The modded-item registry scan (§M21, 0.4.1): the book
+        // is seeded from DivinityEconomy's vanilla tables, so
+        // without this pass every modded item on the hybrid
+        // server stands in no book entry. onEnable runs after
+        // mod registration on Mohist/Youer (the registry is
+        // complete by the time any plugin enables), so the
+        // walk sees every item the server carries. The scan is
+        // wrapped so it can NEVER fail the enable: a scan
+        // exception logs a warning and the market enables
+        // without it; /market scan retries on demand.
+        if (getConfig().getBoolean("market.scan-modded-on-startup", true)) {
+            try {
+                var scan = runModdedScan("STARTUP");
+                getLogger().info("ArgutusMarket: modded-item scan (startup): " + scan.added()
+                        + " new modded item(s) seeded into the book at " + scan.seedPrice()
+                        + " — the book now holds " + store.tradeableKeys().size() + " tradeable keys.");
+            } catch (RuntimeException ex) {
+                getLogger().warning("ArgutusMarket: the startup modded-item scan failed (" + ex
+                        + ") — the market enables without it; run /market scan to retry.");
+            }
+        }
+
         var rebuilds = new RebuildManager(store, service, sharedDir,
                 new File(getDataFolder(), "rebuild-candidate"),
                 this::referenceTable,
@@ -530,6 +553,36 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
     /** The current market day (epoch day in the configured zone) — the snapshot/cap day the NPCs original read from its town book. */
     public long dayIndex() {
         return LocalDate.now(dayZone).toEpochDay();
+    }
+
+    /**
+     * Run the modded-item registry scan (§M21): gather this
+     * server's registry item keys and hand them to the service
+     * with the configured seed price. The one entry point both
+     * the startup leg and /market scan call, so the two runs
+     * are the same act with different actors.
+     */
+    public MarketService.ScanResult runModdedScan(String actor) {
+        return service.scanModdedItems(actor, registryItemKeys(),
+                getConfig().getDouble("market.modded-seed-price", 1.0), System.currentTimeMillis());
+    }
+
+    /**
+     * Every item key in this server's registry: the Material
+     * table IS the item registry a Bukkit-family server exposes
+     * — on the hybrid (Mohist/Youer) the mods' items stand in
+     * it under their own namespaces, on a vanilla server every
+     * entry is minecraft:-namespaced and the scan provably
+     * adds nothing. Keys are the raw registry keys
+     * (namespace:path); ItemKeys canonicalisation — the one
+     * identity rule — happens in the scan seam.
+     */
+    private java.util.List<String> registryItemKeys() {
+        java.util.List<String> keys = new java.util.ArrayList<>();
+        for (Material mat : Material.values()) {
+            if (mat.isItem()) keys.add(mat.getKey().toString());
+        }
+        return keys;
     }
 
     public MarketService service() { return service; }

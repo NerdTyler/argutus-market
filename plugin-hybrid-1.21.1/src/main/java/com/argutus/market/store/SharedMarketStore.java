@@ -139,6 +139,8 @@ public final class SharedMarketStore {
     private long bookMtime = -1;
     /** §M20 (0.4.0): admin-banned keys (items and enchant: keys) — Divinity's /banitem + /banenchant ALLOWED toggle. A banned key does not trade. */
     private final Set<String> bannedKeys = new LinkedHashSet<>();
+    /** §M21 (0.4.1): the scanned basis — book entries the modded-item registry scan seeded (registry key → seed price). A book fact, persisted like the imported basis; the scan adds, nothing here ever overwrites. */
+    private final Map<String, Double> scannedBasis = new LinkedHashMap<>();
     // per-player shards (cache; disk is the shared truth)
     private final Map<UUID, PlayerShard> shards = new HashMap<>();
 
@@ -283,14 +285,18 @@ public final class SharedMarketStore {
         return defaultReferencePrice > 0 || !referencePrices.isEmpty();
     }
 
-    /** The basis price of one modded key: an admin price override first, then the imported Divinity basis (§M16), then its table price, or the scrap default when unlisted. Null for vanilla keys. */
+    /** The basis price of one modded key: an admin price override first, then the imported Divinity basis (§M16), then its table price, then the scanned basis (§M21 — a real book entry the registry scan seeded), or the scrap default when unlisted. Null for vanilla keys. */
     public Double referenceBasis(String key) {
         if (!ItemKeys.isModdedKey(key)) return null;
         Double override = priceOverrides.get(key);
         if (override != null) return override;
         Double imported = importedBasis.get(key);
         if (imported != null) return imported;
-        return referencePrices.getOrDefault(key, defaultReferencePrice);
+        Double listed = referencePrices.get(key);
+        if (listed != null) return listed;
+        Double scanned = scannedBasis.get(key);
+        if (scanned != null) return scanned;
+        return defaultReferencePrice;
     }
 
     // ------------------------------------------------------------ admin price overrides + stock (Divinity parity: setvalue / setstock)
@@ -344,15 +350,44 @@ public final class SharedMarketStore {
         return PriceMath.mimicPrice(basis, REFERENCE_SEED_QTY, q, REFERENCE_ELASTICITY);
     }
 
-    /** Every key the market can quote: the snapshot's canonical names plus the reference table's registry keys plus the imported basis keys (§M16). */
+    /** Every key the market can quote: the snapshot's canonical names plus the reference table's registry keys plus the imported basis keys (§M16) plus the scanned basis keys (§M21). */
     public synchronized List<String> tradeableKeys() {
         java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
         Snapshot s = latest();
         if (s != null) out.addAll(s.entries().keySet());
         out.addAll(referencePrices.keySet());
         out.addAll(importedBasis.keySet());
+        out.addAll(scannedBasis.keySet());
         return List.copyOf(out);
     }
+
+    // ------------------------------------------------------------ §M21 the scanned basis (registry scan seeds)
+
+    /**
+     * Add scan-seeded entries (§M21): each lands ONLY where the
+     * scanned basis holds no entry yet — putIfAbsent, so a seed
+     * can never overwrite a price the book already carries (the
+     * service's ModScanMath pass already excluded every priced,
+     * banned, and token-duplicate key; this is the store-side
+     * half of the same never-overwrite rule, and it is what the
+     * rebuild's MODDED_SCAN replay applies). Keys canonicalise
+     * through ItemKeys; only modded keys with a positive price
+     * land. Returns the keys that actually landed, in input
+     * order — the caller event-logs exactly those.
+     */
+    public List<String> addScannedEntries(Map<String, Double> entries) {
+        List<String> landed = new ArrayList<>();
+        if (entries == null) return landed;
+        entries.forEach((k, v) -> {
+            String key = ItemKeys.keyOf(k);
+            if (!ItemKeys.isModdedKey(key) || v == null || v <= 0) return;
+            if (scannedBasis.putIfAbsent(key, v) == null) landed.add(key);
+        });
+        return landed;
+    }
+
+    /** Every scan-seeded entry (registry key → seed price), in seed order. */
+    public Map<String, Double> scannedBasis() { return Map.copyOf(scannedBasis); }
 
     // ------------------------------------------------------------ §M16 the imported basis (one-time Divinity import)
 
@@ -827,6 +862,7 @@ public final class SharedMarketStore {
         m.put("trade-log", log);
         m.put("reference-prices", new LinkedHashMap<>(referencePrices));
         m.put("imported-basis", new LinkedHashMap<>(importedBasis));
+        m.put("scanned-basis", new LinkedHashMap<>(scannedBasis));
         m.put("divinity-import-stamp", divinityImportStamp);
         m.put("price-overrides", new LinkedHashMap<>(priceOverrides));
         m.put("banned-keys", new ArrayList<>(bannedKeys));
@@ -846,6 +882,7 @@ public final class SharedMarketStore {
         tradeLog.clear();
         referencePrices.clear();
         importedBasis.clear();
+        scannedBasis.clear();
         divinityImportStamp = 0;
         priceOverrides.clear();
         bannedKeys.clear();
@@ -896,6 +933,9 @@ public final class SharedMarketStore {
         }
         if (m.get("imported-basis") instanceof Map<?, ?> im) {
             im.forEach((k, v) -> { if (k instanceof String ks && v instanceof Number vn) importedBasis.put(ks, vn.doubleValue()); });
+        }
+        if (m.get("scanned-basis") instanceof Map<?, ?> sm2) {
+            sm2.forEach((k, v) -> { if (k instanceof String ks && v instanceof Number vn) scannedBasis.put(ks, vn.doubleValue()); });
         }
         divinityImportStamp = m.get("divinity-import-stamp") instanceof Number n ? n.longValue() : 0;
         if (m.get("price-overrides") instanceof Map<?, ?> om) {

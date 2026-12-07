@@ -985,3 +985,93 @@ the jar's sell bytecode checks the `max` word only; `all`
 is an Argutus superset, kept deliberately. §M15/§M13's
 held-item description of `/esellall` is corrected to
 Divinity's whole-inventory scope.
+
+## §M21 The modded-item registry scan (0.4.1)
+
+**The gap (Tyler, 2026-12-07).** The book is seeded from
+DivinityEconomy's tables, and Divinity is a vanilla plugin:
+its materials table names no modded item. On the hybrid
+(Mohist/Youer) server every modded item therefore stood in
+no book entry — the §51.7 reference book could quote it at
+the flat scrap default, but it appeared in no tradeable-key
+list, no price feed, no book surface at all. The market had
+never accounted for the mods. Tyler's order: a scan,
+runnable on command AND at server launch, that checks for
+all items that are not vanilla and adds the missing ones to
+the market for that server.
+
+**The seam (`logic/ModScanMath`, pure).** Registry keys in
+(canonicalised through ItemKeys — the one identity rule),
+the book's keys and the banned set in, the keys to add out.
+A key is added exactly when: it is NOT vanilla (after
+canonicalisation it still carries a non-minecraft
+namespace); it is NOT already priced (no snapshot, table,
+imported-basis, or earlier-scan entry — the scan NEVER
+overwrites an existing price); it is NOT banned (the §M20
+ALLOWED toggle outranks the scan); and it is NOT a
+variant-token duplicate (a candidate whose path is a §M20
+variant token the book already carries — a mod-registered
+BOGGED_SPAWNER against the book's BOGGED_SPAWNER token —
+would split one item family's market across two keys; the
+token entry already prices that family). Output is sorted
+and duplicate-free, so the scan is idempotent by
+construction: a second run's book set already contains
+everything the first added.
+
+**The act (`MarketService.scanModdedItems`).** Each missing
+key is seeded into the book's SCANNED BASIS (a persisted
+book map, `scanned-basis` in market-book.yml) at config
+`market.modded-seed-price` (default 1.0 — the §51.7 scrap
+precedent), carrying the reference book's standard seed
+stock (100) and elasticity (0.5): from the seed on, the
+entry prices through the same anchored mimic curve as a
+reference entry and drifts with trade. Basis precedence for
+a modded key: admin override → imported Divinity basis →
+config reference table → scanned basis → flat default. The
+store's `addScannedEntries` is putIfAbsent — the second
+lock on the never-overwrite door, and the exact operation
+the rebuild's MODDED_SCAN replay applies. A non-positive
+configured seed falls back to 1.0 (a scan never seeds a
+worthless entry). A run that adds entries saves the book
+and writes ONE hash-chained MODDED_SCAN event (actor,
+added count, seed price, and the entries table the rebuild
+replays — and the §M16 relay sync replicates, so a scan on
+one instance seeds the sister's book too). A run that adds
+nothing commits nothing and writes no event: the log
+remembers acts, not no-ops.
+
+**The doors.** `/market scan` — admin permission (the same
+`argutusmarket.admin` as every other /market admin act),
+player or console, in every lifecycle state (seeding the
+book is bookkeeping, not a trade, so the door gate does not
+apply). It announces the added count, up to ten example
+keys, and "and N more"; a nothing-to-add run says exactly
+that. The startup leg (config
+`market.scan-modded-on-startup`, default TRUE — Tyler asked
+for the launch behaviour) runs once at enable: the host
+gathers the registry from the Material table (the item
+registry a Bukkit-family server exposes; on Mohist/Youer
+mod registration is complete by the time any plugin
+enables, and modded items stand in it under their own
+namespaces). One console line reports the run even when it
+adds 0 — on a vanilla server it provably adds nothing,
+because every registry key there is minecraft:-namespaced.
+The startup scan is wrapped so a scan exception logs a
+warning and the plugin still enables.
+
+**Reach.** Keys are the full registry keys (namespace:path)
+through the existing ItemKeys canonicalisation — the §51.7
+identity — so /buy, /sell, the GUI hub, /search, the price
+feed, and the placeholders all reach the new entries with
+no door changes: every one of those surfaces already reads
+`tradeableKeys()` + `bookQuote`, and scanned keys join
+`tradeableKeys()`. The Divinity-format export iterates the
+same list on the snapshot cadence; its materials table
+stays vanilla-only by its documented §M16 design (Divinity's
+format is a vanilla-material table — reference-book modded
+keys were never exported either), and the NPCs price hook
+prices modded work through its own §51.7 reference basis,
+unchanged. Entries land in the shared book: on the vanilla
+server the new keys are inert (the items cannot be held
+there) — the accepted shape, per Tyler's "for that server"
+framing.
