@@ -1,6 +1,7 @@
 package com.argutus.market.command;
 
 import com.argutus.market.ArgutusMarket;
+import com.argutus.market.logic.AmountWords;
 import com.argutus.market.logic.ItemKeys;
 import com.argutus.market.logic.XpMath;
 import com.argutus.market.service.MarketService;
@@ -170,22 +171,27 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         if (args.length < 2) { p.sendMessage("§eUsage: /" + label + " <material> <amount>"); return; }
         Material mat = Material.matchMaterial(ItemKeys.keyOf(args[0]));
         if (mat == null) { p.sendMessage("§cUnknown item: " + args[0]); return; }
-        int want = parseInt(args[1], -1);
+        // §M19: max/all resolve against the held count; the echo keeps the typed
+        // word so the confirm re-run re-judges against the held count at that moment.
+        int want = AmountWords.parse(args[1], heldOf(p, mat));
         if (want <= 0) { p.sendMessage("§cAmount must be a positive number."); return; }
-        doSell(p, mat, want, label, "/" + label + " " + args[0] + " " + want);
+        doSell(p, mat, want, label, "/" + label + " " + args[0] + " " + args[1]);
     }
 
     private void hand(Player p, String[] args, String label, boolean buying) {
         ItemStack handItem = p.getInventory().getItemInMainHand();
         if (handItem == null || handItem.getType() == Material.AIR) { p.sendMessage("§cYour hand is empty."); return; }
         if (args.length < 1) { p.sendMessage("§eUsage: /" + label + " <amount>"); return; }
-        int want = parseInt(args[0], -1);
-        if (want <= 0) { p.sendMessage("§cAmount must be a positive number."); return; }
         if (buying) {
+            // The buy side stays numeric-only (§M19): a buy-max semantic is the owner's call, not this port's.
+            int want = parseInt(args[0], -1);
+            if (want <= 0) { p.sendMessage("§cAmount must be a positive number."); return; }
             String key = ItemKeys.keyOf(handItem.getType().getKey().toString());
             doBuy(p, key, want, label, "/" + label + " " + want);
         } else {
-            doSell(p, handItem.getType(), want, label, "/" + label + " " + want);
+            int want = AmountWords.parse(args[0], heldOf(p, handItem.getType()));
+            if (want <= 0) { p.sendMessage("§cAmount must be a positive number."); return; }
+            doSell(p, handItem.getType(), want, label, "/" + label + " " + args[0]);
         }
     }
 
@@ -359,7 +365,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
     private void xp(Player p, String[] args, String label, boolean buying) {
         if (!plugin.xpEnabled()) { p.sendMessage("§cThe XP market is disabled on this server."); return; }
         if (args.length < 1) { p.sendMessage("§eUsage: /" + label + " <amount>"); return; }
-        int amount = parseInt(args[0], -1);
+        // §M19: the sell side resolves max/all against the player's total XP; xpbuy stays numeric-only.
+        int amount = buying ? parseInt(args[0], -1) : AmountWords.parse(args[0], xpOf(p));
         if (amount <= 0) { p.sendMessage("§cAmount must be a positive number."); return; }
         long now = System.currentTimeMillis();
         if (buying) {
@@ -379,7 +386,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
             var j = service.judgeXpSell(p.getUniqueId(), amount, mine, plugin.dayIndex());
             if (!j.ok()) { p.sendMessage("§c" + j.refusal()); pending.remove(p.getUniqueId()); return; }
             if (!confirmArmed(p, "xpsell", String.valueOf(j.qty()))) {
-                p.sendMessage("§eSell " + j.qty() + " XP for " + fmt(j.total()) + "? Run /" + label + " " + j.qty() + " again to confirm.");
+                // The echo keeps the typed word (§M19): a keyword re-run re-judges against the XP held then.
+                p.sendMessage("§eSell " + j.qty() + " XP for " + fmt(j.total()) + "? Run /" + label + " " + args[0] + " again to confirm.");
                 return;
             }
             pending.remove(p.getUniqueId());
@@ -451,20 +459,21 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
 
     private void esell(Player p, String[] args, String label) {
         if (args.length < 2) { p.sendMessage("§eUsage: /" + label + " <enchant> <levels>"); return; }
-        int levels = parseInt(args[1], -1);
-        if (levels <= 0) { p.sendMessage("§cLevels must be a positive number."); return; }
         org.bukkit.enchantments.Enchantment ench = EnchantItems.resolve(args[0]);
         if (ench == null) { p.sendMessage("§cUnknown enchant: " + args[0]); return; }
         String key = MarketService.enchantKeyOf(args[0]);
         ItemStack hand = heldItem(p);
         if (hand == null) return;
+        // §M19: max/all resolve against the levels of this enchant the held item carries.
+        int levels = AmountWords.parse(args[1], EnchantItems.levelOf(hand, ench));
+        if (levels <= 0) { p.sendMessage("§cLevels must be a positive number."); return; }
         String gate = service.enchantGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
         var j = service.judgeEnchantSell(p.getUniqueId(), key, levels, EnchantItems.levelOf(hand, ench), plugin.dayIndex());
         if (!j.ok()) { p.sendMessage("§c" + j.refusal()); pending.remove(p.getUniqueId()); return; }
         if (!confirmArmed(p, "esell", key + ":" + j.qty())) {
             p.sendMessage("§eSell " + j.qty() + " level(s) of " + MarketService.enchantPathOf(key) + " from the held item for "
-                    + fmt(j.total()) + (j.realMoney() ? "" : " backup credit") + "? Run /" + label + " " + args[0] + " " + j.qty() + " again to confirm.");
+                    + fmt(j.total()) + (j.realMoney() ? "" : " backup credit") + "? Run /" + label + " " + args[0] + " " + args[1] + " again to confirm.");
             return;
         }
         pending.remove(p.getUniqueId());

@@ -1,0 +1,2 @@
+169a8c994cdd5999ac73ba50acd15db933fc562b19467340943eb06edf16ec25  ArgutusMarket-0.3.2-hybrid1.jar
+f39b779ea0ff6f920f50fa4fcd0a6790a139db16732b655c0dde0b9d2a919b39  ArgutusMarket-0.3.2.jar
