@@ -1,9 +1,17 @@
 package com.argutus.market;
 
+import com.argutus.market.command.MailCommands;
 import com.argutus.market.command.MarketCommands;
+import com.argutus.market.economy.DivinityBookExport;
 import com.argutus.market.economy.DivinityEconomyPort;
+import com.argutus.market.economy.DivinityFiles;
 import com.argutus.market.economy.EconomyPort;
 import com.argutus.market.economy.PromotedEconomy;
+import com.argutus.market.economy.ProviderDecision;
+import com.argutus.market.economy.StandaloneEconomyPort;
+import com.argutus.market.mail.MailCourier;
+import com.argutus.market.mail.MailStore;
+import com.argutus.market.service.MailService;
 import com.argutus.market.event.CompositeEventLog;
 import com.argutus.market.event.EventLogPort;
 import com.argutus.market.event.FileEventLog;
@@ -22,6 +30,8 @@ import com.argutus.market.service.MarketService;
 import com.argutus.market.service.RebuildManager;
 import com.argutus.market.service.UpstreamBook;
 import com.argutus.market.store.SharedMarketStore;
+import com.argutus.market.sync.RelaySyncEngine;
+import com.argutus.market.sync.SyncCursor;
 import net.milkbowl.vault.economy.Economy;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
@@ -44,14 +54,20 @@ import java.util.concurrent.TimeUnit;
 /**
  * ArgutusMarket — the market layer as a standalone plugin
  * (SPEC §M1): the §50 price book and the §51 backup market of
- * ArgutusNPCs, ported faithfully, based on DivinityEconomy,
- * cross-server by shared store, and able to outlive
- * DivinityEconomy permanently (§M7).
+ * ArgutusNPCs, ported faithfully. Since 0.3.0 the plugin is
+ * its own economy by default (§M16): standalone mode, Nostr
+ * relay sync cross-server, cross-server mail (§M17), and
+ * DivinityEconomy reduced to a one-time import source /
+ * legacy-mirror source. In legacy-mirror mode the 0.2.0
+ * lifecycle still applies — mirror Divinity, and outlive it
+ * permanently if it dies (§M7).
  *
- * This class is only wiring: the store, the Divinity port, the
- * service, the command, the periodic passes (lifecycle tick,
- * settlement, snapshots, balance sweeps), and — in forever
- * mode — registering this plugin as the Vault economy.
+ * This class is only wiring: the store, the economy port for
+ * the configured mode, the service, the commands, the periodic
+ * passes (lifecycle tick, settlement, snapshots, balance
+ * sweeps, the continuity export, mail expiry), the async sync
+ * + courier tick, and — when this market is the economy —
+ * registering this plugin as the Vault economy.
  */
 public final class ArgutusMarket extends JavaPlugin implements Listener {
 
@@ -59,6 +75,17 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
     private EconomyPort economy;
     private MarketService service;
     private PromotedEconomy promotedEconomy;
+    /** 0.3.0 (§M16): the economy mode — standalone (this plugin IS the economy; Divinity is a one-time import source) vs legacy-mirror (the 0.2.0 wiring). */
+    private boolean standaloneMode;
+    /** False only when the standalone provider decision BLOCKED registration (a foreign Vault economy + no take-over): the market then opens read-only. */
+    private boolean providerArmed = true;
+    /** A deliberate take-over registers at Highest so the foreign provider is actually displaced. */
+    private boolean takeoverPriority;
+    private FileEventLog fileEventLog;
+    private RelaySyncEngine syncEngine;
+    private DivinityBookExport divinityExport;
+    private MailStore mailStore;
+    private MailService mailService;
     private NostrSigner signer;
     private PriceFeed priceFeed;
     private FederationService federation;
@@ -100,7 +127,14 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
             return t;
         });
 
-        economy = new DivinityEconomyPort(this);
+        // Economy mode (§M16, 0.3.0): standalone is the default —
+        // this plugin IS the economy and DivinityEconomy is never
+        // consulted at runtime (it remains only as the one-time
+        // import's source). legacy-mirror keeps the exact 0.2.0
+        // wiring for deployments that have not migrated yet.
+        standaloneMode = !"legacy-mirror".equalsIgnoreCase(
+                getConfig().getString("market.economy-mode", "standalone"));
+        economy = standaloneMode ? new StandaloneEconomyPort(store) : new DivinityEconomyPort(this);
         var settings = new MarketService.Settings(
                 getConfig().getDouble("backup-market.daily-sell-cap", 400),
                 getConfig().getInt("backup-market.max-qty", 640),
@@ -122,6 +156,33 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         service.setTradingEnabled(getConfig().getBoolean("market.trading-enabled", true));
         if (!service.tradingEnabled()) {
             getLogger().warning("ArgutusMarket: market.trading-enabled is FALSE — MIRROR MODE: this instance mirrors DivinityEconomy, sweeps balances, and broadcasts its price book, but every trade refuses; trading still runs through the live market.");
+        }
+        // The standalone provider decision (§M16) lands BEFORE
+        // startup: standalone pins the state to PROMOTED inside
+        // onStartup, which fires the registration hook — the
+        // decision decides whether that hook may register, and
+        // at what priority. A foreign Vault economy is never
+        // silently hijacked: without take-over the market opens
+        // read-only and every money act names the conflict.
+        service.setStandaloneMode(standaloneMode);
+        if (standaloneMode) {
+            boolean takeOver = getConfig().getBoolean("market.take-over-economy", false);
+            var decision = ProviderDecision.decide(true, takeOver, existingEconomyName(), "ArgutusMarket");
+            switch (decision.outcome()) {
+                case REGISTER -> getLogger().info("ArgutusMarket: standalone mode — no foreign Vault economy registered; this market will register as the economy.");
+                case TAKEOVER -> {
+                    takeoverPriority = true;
+                    getLogger().warning("ArgutusMarket: standalone TAKE-OVER — " + decision.foreignProvider()
+                            + " is registered as the Vault economy and market.take-over-economy is set, so this market registers OVER it (highest priority). This is the deliberate migration posture.");
+                }
+                case BLOCKED -> {
+                    providerArmed = false;
+                    service.setProviderBlocked(ProviderDecision.blockedRefusal(decision.foreignProvider()));
+                    getLogger().severe("ArgutusMarket: standalone mode but " + decision.foreignProvider()
+                            + " is the registered Vault economy and market.take-over-economy is NOT set — this market opens READ-ONLY (no provider registration, money acts refuse) until the operator resolves the conflict.");
+                }
+                case NOT_APPLICABLE -> { /* legacy mode — unreachable here */ }
+            }
         }
         service.onStartup(System.currentTimeMillis());
 
@@ -146,6 +207,85 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         priceFeed.publishProfile();
 
         var cmd = new MarketCommands(this, service, rebuilds);
+        // The one-time Divinity import (§M16): the host supplies
+        // the source — DivinityEconomy's data folder beside this
+        // plugin's folder in plugins/. In standalone mode this
+        // command is the ONLY code path that ever reads it.
+        cmd.setImporter(force -> service.importDivinity(
+                new DivinityFiles(new File(getDataFolder().getParentFile(), "DivinityEconomy")),
+                force, dayIndex(), System.currentTimeMillis()));
+
+        // Cross-server mail (§M17): the local mail desk, the
+        // courier over the sync relays (content only ever inside
+        // NIP-17 wraps between market identities), and the
+        // service. No courier (no relays or no DM crypto) leaves
+        // mail working on this instance only, loudly logged.
+        if (getConfig().getBoolean("mail.enabled", true)) {
+            mailStore = new MailStore(new File(getDataFolder(), "mail"));
+            mailStore.load();
+            MailCourier courier = null;
+            java.util.List<String> syncRelays = getConfig().getStringList("nostr.relays");
+            if (signer != null && signer.dmCrypto() != null && !syncRelays.isEmpty()) {
+                courier = new MailCourier(signer, new WebSocketTransport(syncRelays, 10_000, getLogger()), getLogger());
+            } else {
+                getLogger().warning("ArgutusMarket mail: no courier (sync relays unconfigured or the identity cannot do NIP-17) — mail works on THIS server only until relays are configured.");
+            }
+            var mailConfig = new MailService.Config(
+                    getConfig().getLong("mail.expiry-days", 30) * 86_400_000L,
+                    getConfig().getBoolean("mail.notify-linked", true),
+                    getConfig().getInt("mail.max-attachments", 9),
+                    getConfig().getInt("mail.max-body-chars", 1000),
+                    60_000L, 10L * 60_000L);
+            mailService = new MailService(mailStore, service, courier, mailConfig, getLogger());
+            var mailCmd = new MailCommands(this, mailService, platformTag());
+            cmd.setMailCommands(mailCmd);
+            var mailPc = getCommand("mail");
+            if (mailPc != null) { mailPc.setExecutor(mailCmd); mailPc.setTabCompleter(mailCmd); }
+            Bukkit.getPluginManager().registerEvents(mailCmd, this);
+        }
+
+        // Relay sync (§M16): the receipt stream IS the sync
+        // payload — instances sharing the market identity and
+        // the operator's private sync relays replicate book,
+        // balances, mail claims, and the directory by applying
+        // each other's signed, hash-chained events. The shared
+        // store remains as cache/fallback. All transport I/O
+        // runs on the async tick below (the 0.1.2 law).
+        if ("nostr".equalsIgnoreCase(getConfig().getString("market.sync-transport", "nostr"))
+                && !getConfig().getStringList("nostr.relays").isEmpty() && signer != null) {
+            File cursorFile = new File(getDataFolder(), "sync-cursor.txt");
+            syncEngine = new RelaySyncEngine(signer,
+                    new WebSocketTransport(getConfig().getStringList("nostr.relays"), 10_000, getLogger()),
+                    store,
+                    () -> fileEventLog == null ? java.util.List.of() : fileEventLog.replay(),
+                    resolveInstanceId(), this::trustedSyncAuthors,
+                    SyncCursor.load(cursorFile), cursorFile,
+                    settings.snapshotRetentionDays(), getLogger());
+            syncEngine.setExtraApplier(e -> { if (mailService != null) mailService.applyRemoteEvent(e); });
+            syncEngine.setStateName(() -> service.state().name());
+            getLogger().info("ArgutusMarket sync: Nostr relay sync is the cross-server transport (relays: "
+                    + getConfig().getStringList("nostr.relays").size() + " configured). The shared store remains as local cache/fallback.");
+        } else {
+            getLogger().info("ArgutusMarket sync: relay sync inactive (transport '" + getConfig().getString("market.sync-transport", "nostr")
+                    + "', " + getConfig().getStringList("nostr.relays").size() + " sync relays) — the shared store carries cross-server state, as in 0.2.0.");
+        }
+
+        // The NPCs continuity export (§M16): in standalone mode
+        // the market maintains a Divinity-format copy of its
+        // book at the configured path, so file-reading consumers
+        // (ArgutusNPCs' MarketPriceHook) keep pricing from
+        // Argutus data after DivinityEconomy is removed. In
+        // legacy-mirror Divinity owns its files — no export.
+        {
+            String exportPath = getConfig().getString("export.divinity-path", "divinity-export");
+            File exportDir = new File(exportPath);
+            if (!exportDir.isAbsolute()) exportDir = new File(getDataFolder(), exportPath);
+            divinityExport = new DivinityBookExport(standaloneMode, exportDir);
+            if (standaloneMode) {
+                getLogger().info("ArgutusMarket export: maintaining the Divinity-format book export at " + exportDir.getAbsolutePath()
+                        + " (materials.yml + enchants.yml, refreshed on the snapshot cadence) for file-reading consumers.");
+            }
+        }
         // Command parity (§M5): /backupmarket is the primary player
         // command — the same word and subcommands as the ArgutusNPCs
         // built-in market it will one day replace — and /market is a
@@ -189,6 +329,10 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
             });
             service.snapshotPass(dayIndex(), now);
             service.balanceSweepTick(this::gatherBalances, now);
+            // The NPCs continuity export rides the snapshot cadence (§M16): it rewrites only when the book moved.
+            if (divinityExport != null) divinityExport.tick(store, service::bookQuote);
+            // Mail expiry (§M17): local bookkeeping + money legs only — refunds and fund returns credit through the books; the return-mail wraps publish on the async courier tick.
+            if (mailService != null) mailService.expiryPass(now);
         }, 1200L, 1200L);
 
         // The minute tick (ASYNC — never the server thread): the
@@ -201,6 +345,18 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
             federationTick(now);
         }, 1200L, 1200L);
 
+        // The sync tick (ASYNC — never the server thread): relay
+        // sync (§M16) and the mail courier (§M17). Both block on
+        // WebSocket round trips with bounded timeouts; a relay
+        // outage here queues work in the local outbox/store and
+        // never touches trading or the server thread.
+        long syncPeriodTicks = Math.max(200L, getConfig().getLong("sync.interval-seconds", 45) * 20L);
+        Bukkit.getScheduler().runTaskTimerAsynchronously(this, () -> {
+            long now = System.currentTimeMillis();
+            if (syncEngine != null) syncEngine.tick(now);
+            if (mailService != null) mailService.courierTick(now);
+        }, syncPeriodTicks, syncPeriodTicks);
+
         getLogger().info("ArgutusMarket enabled — state: " + service.state()
                 + ", shared store: " + sharedDir.getAbsolutePath());
     }
@@ -211,6 +367,7 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         // on disable too, so a clean stop never loses balances.
         if (service != null) service.balanceSweepNow(this::gatherBalances, System.currentTimeMillis());
         if (store != null) store.save();
+        if (mailStore != null) mailStore.save();
         if (federation != null) federation.saveState(federationStateFile());
         // Drain the Nostr executor with a bound: queued receipts
         // get their chance to land; a wedged relay cannot hang
@@ -234,6 +391,14 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
             String n = Bukkit.getOfflinePlayer(id).getName();
             return n == null ? id.toString() : n;
         });
+        // Mail (§M17): a join refreshes the identity directory (names are how mail is addressed) and announces waiting mail.
+        if (mailService != null) {
+            mailService.observeName(e.getPlayer().getUniqueId(), e.getPlayer().getName(), System.currentTimeMillis());
+            int unread = mailService.unreadCount(e.getPlayer().getUniqueId());
+            if (unread > 0) {
+                e.getPlayer().sendMessage("§6You have " + unread + " unread mail — §f/mail inbox§6 to read it. Mail follows you across every connected server.");
+            }
+        }
     }
 
     /** The current market day (epoch day in the configured zone) — the snapshot/cap day the NPCs original read from its town book. */
@@ -301,7 +466,8 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
      */
     private EventLogPort buildEventLog(File sharedDir, String instanceId) {
         java.util.List<EventLogPort> logs = new java.util.ArrayList<>();
-        logs.add(new FileEventLog(new File(sharedDir, "events"), instanceId, getLogger()));
+        fileEventLog = new FileEventLog(new File(sharedDir, "events"), instanceId, getLogger());
+        logs.add(fileEventLog);
         java.util.List<String> relays = getConfig().getStringList("nostr.relays");
         if (!relays.isEmpty()) {
             java.util.Set<String> trusted = new java.util.LinkedHashSet<>();
@@ -406,6 +572,70 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
     /** The market's public Nostr address (for /market status). */
     public String marketNpub() {
         return signer == null ? "(identity unavailable)" : signer.npub();
+    }
+
+    /** The currently registered Vault economy's name, or null — the provider decision's input (§M16). Guarded: a half-built provider must never take enable down. */
+    private String existingEconomyName() {
+        try {
+            var reg = Bukkit.getServicesManager().getRegistration(Economy.class);
+            if (reg == null || reg.getProvider() == null) return null;
+            return reg.getProvider().getName();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** The economy-mode line for /market status (§M16): the mode and the provider posture, always on display. */
+    public String economyModeLine() {
+        if (!standaloneMode) return "legacy-mirror (0.2.0 behaviour — DivinityEconomy is the live economy source)";
+        if (!providerArmed) return "standalone — READ-ONLY (Vault provider conflict; market.take-over-economy is not set)";
+        return "standalone (this market is the economy" + (takeoverPriority ? ", by take-over" : "") + ")";
+    }
+
+    /** The sync line for /market status (§M16): transport, cursor height, and the peers this instance has heard announce themselves. */
+    public String syncStatusLine() {
+        if (syncEngine == null) return "shared-store (legacy transport)";
+        StringBuilder sb = new StringBuilder("nostr relays — applied ")
+                .append(syncEngine.cursor().appliedCount()).append(" events");
+        var peers = syncEngine.peerStates();
+        if (!peers.isEmpty()) {
+            sb.append("; peers: ");
+            boolean first = true;
+            for (var e : peers.entrySet()) {
+                if (!first) sb.append(", ");
+                first = false;
+                sb.append(e.getKey()).append(" (").append(e.getValue().state()).append(", book day ").append(e.getValue().bookDay()).append(")");
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Whose signed events the sync engine may apply (§M16): the
+     * market's own identity (the fleet shares it), federation
+     * members in good standing, and the operator's configured
+     * trusted pubkeys. Recomputed per tick so federation changes
+     * land without a restart. Signature + chain validity are
+     * checked separately, for every event, regardless.
+     */
+    private java.util.Set<String> trustedSyncAuthors() {
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        if (signer != null) out.add(signer.pubkeyHex());
+        if (federation != null) {
+            for (FederationService.MemberView m : federation.membersView()) {
+                if (!m.denied()) out.add(m.pubkeyHex());
+            }
+        }
+        for (String t : getConfig().getStringList("nostr.trusted-pubkeys")) {
+            try { out.add(MarketEvent.hex(com.argutus.market.event.nostr.Bech32.keyBytes(t, "npub"))); }
+            catch (RuntimeException ignored) {}
+        }
+        return out;
+    }
+
+    /** This server's platform tag for mail escrow (§M17): an exact item form is claimable where the tag matches. */
+    private String platformTag() {
+        return "paper:" + Bukkit.getBukkitVersion();
     }
 
     /** Whether the XP market (§M12) is enabled here — config-gated, default on. */
@@ -611,13 +841,20 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
     // ------------------------------------------------------------ forever mode: this plugin as the Vault economy
 
     private void registerPromotedEconomy() {
+        if (!providerArmed) {
+            // §M16 BLOCKED: standalone without take-over and a foreign provider registered — never hijack it.
+            getLogger().severe("ArgutusMarket: NOT registering as the Vault economy — the standalone provider decision blocked it (foreign provider, no take-over). The market stays read-only.");
+            return;
+        }
         if (promotedEconomy == null) {
             promotedEconomy = new PromotedEconomy(store,
                     getConfig().getString("economy.currency-name-singular", "coin"),
                     getConfig().getString("economy.currency-name-plural", "coins"));
         }
-        Bukkit.getServicesManager().register(Economy.class, promotedEconomy, this, ServicePriority.High);
-        getLogger().warning("ArgutusMarket: registered as the Vault economy provider (forever mode).");
+        Bukkit.getServicesManager().register(Economy.class, promotedEconomy, this,
+                takeoverPriority ? ServicePriority.Highest : ServicePriority.High);
+        getLogger().warning("ArgutusMarket: registered as the Vault economy provider"
+                + (standaloneMode ? " (standalone mode" + (takeoverPriority ? ", take-over" : "") + ")." : " (forever mode)."));
     }
 
     private void unregisterPromotedEconomy() {

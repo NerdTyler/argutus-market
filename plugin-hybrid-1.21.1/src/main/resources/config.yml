@@ -40,6 +40,40 @@ market:
   # switchover, so two markets never trade the same items
   # against separate books.
   trading-enabled: true
+  # ECONOMY MODE (§M16, 0.3.0):
+  #   standalone    — THIS plugin is the economy. It registers
+  #     itself as the Vault economy provider at boot and never
+  #     reads DivinityEconomy at runtime: prices come from its
+  #     own book (seeded by the one-time /market import divinity,
+  #     or by config/reference prices) and balances are its own
+  #     from boot/import onward. DivinityEconomy does not need
+  #     to be installed at all. THIS IS THE DEFAULT.
+  #   legacy-mirror — the 0.2.0 behaviour, kept for deployments
+  #     that have not migrated: DivinityEconomy is the live
+  #     source, mirrored by snapshots and balance sweeps, with
+  #     the 24h-absence promotion to forever mode.
+  # MIGRATION WARNING: an existing mirroring deployment must
+  # NOT flip to standalone casually — run the final
+  # /market import divinity first, then flip, in one restart
+  # (the exact sequence is in BUILD-NOTES.md). Fresh installs
+  # just use the default.
+  economy-mode: standalone
+  # TAKE-OVER (standalone only): if ANOTHER Vault economy
+  # provider is already registered, standalone mode normally
+  # refuses to hijack it — the market opens read-only and names
+  # the conflict. Set this TRUE only deliberately, at migration
+  # time, to register over the existing provider.
+  take-over-economy: false
+  # CROSS-SERVER SYNC TRANSPORT (§M16):
+  #   nostr  — market instances replicate through the signed
+  #     receipt stream on the relays under nostr.relays (your
+  #     private sync relays — balances and ledger data travel
+  #     ONLY there, never to the public feed relays). The local
+  #     store stays as cache/fallback: a relay outage queues
+  #     sync and never blocks trading.
+  #   shared-store — the 0.2.0 transport: the shared directory
+  #     below carries cross-server state.
+  sync-transport: nostr
   # The upstream market's npub. PUBLISH-TIME VALUE: the Argutus
   # main market's npub goes here as the shipped default (filled
   # in when that identity exists at publish/deploy time). Until
@@ -93,8 +127,44 @@ federation:
 # For a two-server deployment, point BOTH instances at the same
 # mounted shared directory, e.g.:
 #   path: /mnt/shared/argutus-market
+# With sync-transport: nostr (the 0.3.0 default) this directory
+# is each instance's LOCAL cache/fallback — give each instance
+# its own path; the relays carry the state between them.
 shared-store:
   path: shared
+
+# Relay sync cadence (§M16): how often this instance flushes
+# its outbox to the sync relays, applies what they hold, and
+# announces its state. Also the mail courier's cycle (§M17).
+sync:
+  interval-seconds: 45
+
+# The NPCs continuity export (§M16): in STANDALONE mode the
+# market maintains a Divinity-format copy of its book
+# (materials.yml + enchants.yml, Divinity's own field shape)
+# at this path, refreshed on the snapshot cadence — so
+# file-reading consumers like ArgutusNPCs' price hook keep
+# pricing from Argutus data after DivinityEconomy is removed.
+# In legacy-mirror mode Divinity owns its files and no export
+# is written. Relative paths resolve under the data folder.
+export:
+  divinity-path: divinity-export
+
+# Cross-server mail (§M17): mailboxes per player UUID,
+# deliverable on any connected instance; money and items as
+# attachments; content travels only inside NIP-17 gift wraps
+# between market identities on the sync relays.
+mail:
+  enabled: true
+  # Unclaimed mail expires after this many days: money refunds
+  # to the sender, items return as a return mail, and any
+  # unspent compensation fund goes home too.
+  expiry-days: 30
+  # Linked-npub players get a NIP-17 arrival notification
+  # (notification only — never the mail's content).
+  notify-linked: true
+  max-attachments: 9
+  max-body-chars: 1000
 
 price-book:
   snapshot-retention-days: 7       # §50: rolling retention of the daily DivinityEconomy price snapshots

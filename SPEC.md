@@ -15,11 +15,18 @@ replaced by seams:
 
 ## §M1 Purpose and provenance
 
-The plugin is **based on DivinityEconomy**: all money is Divinity money
-(through Vault/Divinity), and all baseline pricing derives from Divinity.
-The `EconomyPort` seam exists for adaptation — another economy can be
-implemented behind it — but the Divinity implementation is the shipped
-reference implementation and the default. Locked numbers, inherited from
+The plugin began **based on DivinityEconomy** (0.1–0.2: money was
+Divinity money, baseline pricing derived from Divinity). **0.3.0
+decouples it (§M16)**: the default economy mode is *standalone* —
+ArgutusMarket is its own economy, registers itself as the Vault
+provider, prices from its own book, and syncs cross-server over
+Nostr relays. DivinityEconomy survives in exactly two optional
+roles: a **one-time import source** (`/market import divinity`)
+and the **legacy-mirror source** for deployments that have not
+migrated. It is not a runtime dependency; `plugin.yml` requires
+only Vault. The `EconomyPort` seam (§M6) is how the modes are
+implemented — `StandaloneEconomyPort` is the shipped default,
+`DivinityEconomyPort` the legacy mirror. Locked numbers, inherited from
 §50/§51/§51.7 and never retuned: shadow seed quantity **100**, elasticity
 **0.5**, scrap reference default **1.0**, daily sell cap **400**, per-trade
 max quantity **640**, snapshot retention **7 days**.
@@ -67,11 +74,14 @@ shadow-learning curve applies: real trade volume moves the price.
 ## §M6 The EconomyPort seam
 
 `EconomyPort` exposes: liveness, live price entries, buy/sell scales, and
-balance/deposit/withdraw. `DivinityEconomyPort` is the reference
+balance/deposit/withdraw. `DivinityEconomyPort` is the legacy-mirror
 implementation (liveness = the DivinityEconomy plugin present and
 enabled; prices read from its `materials.yml`/`config.yml` with
 mtime-based refresh; money via Vault's registered economy, re-resolved
-per call). `NoOpEconomyPort` exists for tests and closed operation.
+per call). **`StandaloneEconomyPort` (0.3.0, §M16) is the default**:
+its money legs are the market's own live book, its live tables are
+empty by construction (the book is the only price source), and it
+never touches Divinity. `NoOpEconomyPort` exists for tests and closed operation.
 
 ## §M7 Survival: MIRRORING → OUTAGE → (SETTLE | PROMOTION)
 
@@ -396,10 +406,14 @@ the hub. Grid, pagination, quote formatting, and click→action
 mapping live in the Bukkit-free logic/HubGrid; the inventory
 listener only translates clicks.
 
-**Divinity-only surfaces with no Argutus equivalent** (named
-plainly): economy mail (`readmail`, `clearmail`) and `ehelp` — the
-last gap, left by Tyler's order (2026-12-06). If Divinity dies
-forever, those surfaces die with it.
+**Divinity-only surfaces with no Argutus equivalent**: as of
+0.3.0, **none among economy surfaces**. Economy mail — the last
+named gap — is an Argutus feature now (§M17: `/mail`,
+`/market mail`, `/market linknpub`), superseding the earlier
+ruling that left it Divinity-only. The only Divinity-named
+surface still unported is `ehelp`, a static help listing —
+documentation, not an economy surface. If Divinity dies
+forever, nothing a player or an NPC depends on dies with it.
 
 ## §M14 Config reference (abridged)
 
@@ -418,12 +432,22 @@ gate; FALSE = mirror mode); `federation.trend-window-minutes`,
 `price-feed.interval-minutes`; `xp-market.enabled`, `xp-market.seed-price`;
 `day-zone`. Every server-specific value is config; defaults are neutral.
 
+**0.3.0 additions (§M16/§M17)**: `market.economy-mode`
+(standalone|legacy-mirror; default standalone),
+`market.take-over-economy` (default false — a foreign Vault
+provider is never hijacked silently), `market.sync-transport`
+(nostr|shared-store; default nostr), `sync.interval-seconds`
+(default 45), `export.divinity-path` (the NPCs continuity
+export, standalone only), `mail.enabled`, `mail.expiry-days`
+(default 30), `mail.notify-linked` (default true),
+`mail.max-attachments`, `mail.max-body-chars`.
+
 ## §M15 The enchant market (0.2.0)
 
 Divinity's enchant desk, ported on the same disciplines as the item
-market. Tyler's order (2026-12-06): the enchant market joins;
-economy mail stays Divinity-only (§M13's gap list is now mail and
-`ehelp` only).
+market. Tyler's order (2026-12-06): the enchant market joins.
+(Economy mail, Divinity-only when this section was written, became
+an Argutus feature in 0.3.0 — §M17.)
 
 **Commodity class.** Enchants are a distinct class in the same book
 under their own key space, `enchant:<path>` (a namespace-carrying
@@ -484,3 +508,220 @@ two-click arm. Every enchant trade lands in the trade log and the
 event log as a TRADE_BUY / TRADE_SELL act under its enchant key,
 and the book — enchant prices included — is shared cross-server
 (§M8) and broadcast on the price feed (§M10).
+
+## §M16 Decoupling: standalone economy + relay sync (0.3.0)
+
+Tyler's order (2026-12-06): "Decouple the plugin from divinity
+servers and use the nostr relays." Three moves, one release.
+
+**Economy modes.** `market.economy-mode: standalone` (default
+for fresh installs) vs `legacy-mirror` (the exact 0.2.0
+behaviour, kept working). In standalone mode the plugin does
+NOT read Divinity materials/enchants/userdata on any tick,
+does NOT sweep balances from Divinity, and does NOT wait for
+a 24h absence or promotion: the service state pins to
+PROMOTED at boot and the plugin registers itself as the Vault
+Economy provider (Vault remains the money interface for other
+plugins). Known balances (the import's, or the mirroring era's
+books) become live accounts at boot (`STANDALONE_START`).
+Prices come from the Argutus book — seeded by the import or
+by config/scrap/reference — and balances are Argutus-owned
+from boot/import onward.
+
+**Provider conflict.** If another Vault economy provider is
+already registered in standalone mode, the market never
+silently hijacks it. A pure decision (`ProviderDecision`):
+no foreign provider (or our own) → REGISTER (priority High);
+foreign provider + `market.take-over-economy: true` →
+TAKEOVER (priority Highest, loudly logged — the deliberate
+migration posture); foreign provider without take-over →
+BLOCKED: no registration, the market opens read-only, and
+every money act refuses with a message naming the conflict
+and the remedy. The decision is computed before startup; a
+blocked market still serves prices and mail reading.
+
+**The one-time import.** `/market import divinity [force]`
+(admin, two-step confirm) is the ONLY Divinity read left in
+standalone mode — a deliberate act, never a tick. It reads
+Divinity's data folder once through the `DivinityDataSource`
+seam (tables via the port's tolerant parses; userdata
+balances when they are YAML with a balance-shaped field —
+any other storage shape reports "not readable" instead of
+guessing) and seeds: materials → a price snapshot for today
+(**import fidelity: at seed, the book quote EQUALS Divinity's
+table quote** — proven by test), enchants → the persisted
+imported basis, balances → the balance book to the cent, and
+in standalone also live accounts at once. It refuses to re-run
+over a book that already holds player money unless forced.
+The import is event-logged (`DIVINITY_IMPORT` with its full
+payload) so the rebuild tool replays it exactly. The old
+Divinity port's periodic snapshot/sweep paths are gated to
+legacy-mirror (snapshotPass is MIRRORING-only by construction).
+
+**Relay sync.** The §M9 receipt stream IS the sync payload —
+no parallel stack. Instances sharing the market identity
+publish their hash-chained events (kind 30078) to the
+operator's configured sync relays (`nostr.relays`) and apply
+each other's: price-book snapshots/deltas, balance snapshots,
+promotion/handback, mail claim state, and the identity
+directory (§M17) all ride it; federation trend reports already
+travel as NIP-17 DMs (§M11) and are unchanged. Market state
+announcements (`sync-state-<instance>`) let peers see each
+other's state/book day. Consumers verify, for every event:
+the Schnorr signature, the hash-chain id (`idValid()`), and
+that the author is trusted (own identity ∪ federation members
+in good standing ∪ `nostr.trusted-pubkeys`) — anything else is
+rejected. Application is idempotent by event id (a durable
+cursor: applied-id set + published watermark + last-applied
+timestamp); on reconnect the engine backfills since the
+cursor and replays apply nothing twice. **Privacy fence:**
+balances and ledger data travel ONLY on the operator's
+private sync relays — the public price feed (§M10) carries
+prices and book state only, never balances, never trades,
+never player UUIDs (a test asserts all three). The local
+on-disk store remains a cache/fallback: a relay outage queues
+sync in the local log/outbox and never blocks trading or the
+server thread (all transport I/O runs on the async sync tick —
+the 0.1.2 law). `market.sync-transport: shared-store` keeps
+the 0.2.0 shared-directory transport working.
+
+**NPCs continuity export.** ArgutusNPCs' MarketPriceHook
+reads DivinityEconomy's data FILES read-only. In standalone
+mode the market maintains a **Divinity-format export** of its
+book (materials.yml + enchants.yml, Divinity's own field
+shape: ALLOWED/QUANTITY/PRICE/ELASTICITY) at
+`export.divinity-path`, refreshed on the snapshot cadence and
+rewritten only when the book moved — so file-reading
+consumers keep pricing from Argutus data after Divinity is
+removed, with no NPCs change. Modded item keys are not
+exported (Divinity's format is a vanilla-material table);
+enchant keys export by upper-cased path. Unlike hybrid's
+priceless Divinity file, the export carries a real PRICE for
+every entry — Argutus has prices for everything in its book —
+so the export actually FIXES that basis. In legacy-mirror no
+export is written: Divinity owns its files there.
+
+**Zero-effect migration, by construction.** The live swap is
+built so players and NPCs see no change: the import seeds
+quotes equal to Divinity's last quotes (fidelity test),
+balances to the cent, the export keeps the NPCs hook pricing
+from Argutus data, and Vault consumers keep the same
+interface with Argutus as provider. The per-server checklist
+Gord executes inside one empty-gated restart is in
+BUILD-NOTES (staged-market-0.3.0).
+
+## §M17 Cross-server mail (0.3.0)
+
+Tyler's orders (2026-12-06): mail is an Argutus feature —
+addressable by username AND npub, items allowed, with
+try-and-warn cross-version delivery and sender-funded
+compensation for what cannot cross.
+
+**Mailboxes and commands.** A mailbox per player (Minecraft
+UUID), deliverable in game on ANY connected market instance.
+`/mail inbox|read|claim|send`, `/market mail …` as an alias
+over the same handlers. Composing follows the house two-step
+discipline: `/mail send <player|npub> [message]` drafts,
+`/mail attach money <amount>` stages money, `/mail attach
+hand` escrows the held stack OUT of the inventory into the
+draft (cancel/quit hands it back), `/mail attach fund
+[amount]` stages the compensation fund, and `/mail confirm`
+is the act that debits and sends.
+
+**Transport.** The §M16 sync layer. A mail payload is NIP-17
+gift-wrapped TO THE MARKET IDENTITY ITSELF (the fleet shares
+one identity, so every instance can unwrap it and nobody else
+can read it) and published to the operator's private sync
+relays — content is never plaintext on any relay, public or
+private (a test asserts the body never appears in published
+JSON). A local outbox retries unacknowledged pieces on the
+courier tick. Receipt events carry METADATA only
+(`MAIL_SENT` / `MAIL_CLAIM` / `MAIL_DELIVERED` /
+`MAIL_EXPIRED` / `MAIL_FUND_RETURN`): ids, parties, amounts —
+never bodies, never item payloads. Claims are idempotent by
+the piece's own flags + the hash-chained log: money pays
+exactly once, each item delivers exactly once (in exactly one
+form), a claim event that syncs in only ever MARKS — the
+paying happened on the instance that took the claim — and a
+claim that outruns its wrap is remembered as a pending claim
+and applied at filing time. Unclaimed mail expires (config
+`mail.expiry-days`, default 30): money refunds to the sender,
+items return as a return mail, the unspent fund goes home —
+each exactly once, fenced by the expiry-processed set.
+
+**Identity directory.** UUID ↔ current Minecraft username ↔
+optional linked npub, stored with the mail desk and synced as
+`DIRECTORY_UPDATE` events like other market state (latest
+stamp wins). Addressing accepts a username or a linked npub;
+both resolve to the UUID mailbox. Linking:
+`/market linknpub <npub>` mints a one-time code (10 minutes);
+the player proves control by sending that code in a NIP-17 DM
+FROM that npub to the market npub — sender and signature are
+verified by the unwrap itself; wrong sender, wrong code, and
+expired challenges never match. **The plugin never asks for,
+accepts, or transmits an nsec anywhere.** `/market unlinknpub`
+removes the link. A linked npub enables optional NIP-17
+arrival notifications (config `mail.notify-linked`, default
+ON): the notification says mail arrived — never the body.
+Unlinked players lose nothing in game.
+
+**Items — the try-and-warn rule** (Tyler's ruling,
+2026-12-06, replacing escrow-only). Every attachment is
+captured BOTH ways at send time: the **exact form** (the
+serialized stack + the platform tag that wrote it; plain items
+— key + count — ARE their exact form) and the **portable
+form** (registry key, count, enchantments as (enchant key,
+level), display name/lore as plain text, damage as a fraction
+of max durability, an unbreakable flag, and any other
+components mappable generically by key). On the claiming
+platform the plan is one of three, and the UI states it:
+- **EXACT** — the original delivers here (platform tag match,
+  or a plain item whose key exists).
+- **COPY** — the base key exists here but the original cannot
+  be read: a crossed copy is rebuilt from the portable form.
+  The claim UI offers the CHOICE — take the crossed copy now,
+  or keep the exact original for its origin server. Claiming
+  either form spends the item's claim exactly once; the other
+  form is burned. At copy claim the player gets the crossing
+  report: what carried and what did not, BY NAME — never a
+  silent loss.
+- **HELD** — the base key does not exist here at all: no copy
+  is offered, nothing is substituted; the mail shows the item
+  held in escrow with a warning naming the item and where it
+  can be claimed exactly.
+At SEND time, attaching a component-bearing item prints the
+best-effort warning: cross-version delivery will be attempted
+and any losses reported to the recipient at claim.
+
+**Compensation — sender-funded crossing insurance**
+(Tyler's ruling, 2026-12-06). A recipient may accept money in
+exchange for what could not cross — paid from a fund the
+SENDER attaches, never minted by the system. Valuation is
+from the market's own books (pure, unit-tested): a lost
+enchantment is worth its enchant-book quote × levels; a lost
+item (base key missing) its item-book quote × count; an item
+or enchant with no book price values at its reference/scrap
+basis. An unmappable component has no book existence — it is
+named, and worth 0. At send, the estimated total loss (the
+item plus every enchant on it, per attachment) is computed
+and shown with the attached coverage; `/mail attach fund`
+with no amount defaults to the full estimate; any amount ≥ 0
+is allowed; the fund escrows from the sender's balance at
+confirm exactly like a money attachment. At claim, per item,
+the recipient chooses: (a) the crossed copy as-is — original
+spent; (b) the crossed copy PLUS money for each missing part
+at book value, paid from the fund — a part is compensable
+only up to what the fund still holds, and the claim screen
+shows covered vs uncovered parts honestly before the choice;
+or (c) decline settlement — the exact original stays in
+escrow, the fund untouched for that item. For a base-missing
+item: (a) the item's full book value from the fund (item
+spent) or (b) keep escrow. Taking money for any part settles
+the WHOLE item — no later exact claim — and the claim screen
+says so before the two-step confirm. The fund is shared
+across a mail's items (first settled, first covered); partial
+claims leave the remainder attached to the remaining items;
+the unspent remainder returns to the sender when the mail is
+fully claimed (with the completing act) or expires — every
+movement through the event log under the mail's claim
+identity, exactly-once and replay-safe like the rest of mail.

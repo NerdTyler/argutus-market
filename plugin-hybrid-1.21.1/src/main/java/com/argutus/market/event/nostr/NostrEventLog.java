@@ -80,6 +80,23 @@ public final class NostrEventLog implements EventLogPort {
 
     public String pubkeyHex() { return pubkeyHex; }
 
+    /**
+     * Sign + publish ONE already-chained MarketEvent (the relay
+     * sync engine's outbox flush, §M16, reuses the receipt
+     * publication exactly — same kind, same tags, same content —
+     * so a flushed receipt is indistinguishable from a directly
+     * published one, and relays/consumers dedupe by event id).
+     * True when at least one relay accepted it. Never throws.
+     */
+    public static boolean publishEvent(NostrSigner signer, NostrTransport transport, MarketEvent e) {
+        List<List<String>> tags = List.of(
+                List.of("d", e.id()),
+                List.of("t", "argutus-market"));
+        long createdAt = e.timestampMillis() > 0 ? e.timestampMillis() / 1000 : System.currentTimeMillis() / 1000;
+        NostrEvents.SignedEvent signed = signer.signEvent(createdAt, NostrEvents.KIND_APP_DATA, tags, e.toJson());
+        return transport.publish(signed.toJson());
+    }
+
     /** Continue this instance's chain from what the relays already hold (lazy, once, best-effort). */
     private void resumeIfNeeded() {
         if (resumed) return;
@@ -114,12 +131,7 @@ public final class NostrEventLog implements EventLogPort {
         try {
             resumeIfNeeded();
             MarketEvent e = MarketEvent.create(nextSeq, instanceId, timestampMillis, type, data, lastId);
-            List<List<String>> tags = List.of(
-                    List.of("d", e.id()),
-                    List.of("t", "argutus-market"));
-            long createdAt = timestampMillis > 0 ? timestampMillis / 1000 : System.currentTimeMillis() / 1000;
-            NostrEvents.SignedEvent signed = signer.signEvent(createdAt, NostrEvents.KIND_APP_DATA, tags, e.toJson());
-            boolean accepted = transport.publish(signed.toJson());
+            boolean accepted = publishEvent(signer, transport, e);
             if (!accepted) {
                 logger.warning("ArgutusMarket nostr receipts: no configured relay accepted event " + e.id()
                         + " (" + type + ") — the act stands; this receipt exists only in the file log.");

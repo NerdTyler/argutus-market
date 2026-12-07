@@ -280,11 +280,13 @@ public final class SharedMarketStore {
         return defaultReferencePrice > 0 || !referencePrices.isEmpty();
     }
 
-    /** The basis price of one modded key: an admin price override first, then its table price, or the scrap default when unlisted. Null for vanilla keys. */
+    /** The basis price of one modded key: an admin price override first, then the imported Divinity basis (§M16), then its table price, or the scrap default when unlisted. Null for vanilla keys. */
     public Double referenceBasis(String key) {
         if (!ItemKeys.isModdedKey(key)) return null;
         Double override = priceOverrides.get(key);
         if (override != null) return override;
+        Double imported = importedBasis.get(key);
+        if (imported != null) return imported;
         return referencePrices.getOrDefault(key, defaultReferencePrice);
     }
 
@@ -322,13 +324,59 @@ public final class SharedMarketStore {
         return PriceMath.mimicPrice(basis, REFERENCE_SEED_QTY, q, REFERENCE_ELASTICITY);
     }
 
-    /** Every key the market can quote: the snapshot's canonical names plus the reference table's registry keys. */
+    /** Every key the market can quote: the snapshot's canonical names plus the reference table's registry keys plus the imported basis keys (§M16). */
     public synchronized List<String> tradeableKeys() {
         java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
         Snapshot s = latest();
         if (s != null) out.addAll(s.entries().keySet());
         out.addAll(referencePrices.keySet());
+        out.addAll(importedBasis.keySet());
         return List.copyOf(out);
+    }
+
+    // ------------------------------------------------------------ §M16 the imported basis (one-time Divinity import)
+
+    private final Map<String, Double> importedBasis = new LinkedHashMap<>();
+    private long divinityImportStamp = 0;
+
+    /** Replace the imported basis (the one-time import's enchant/modded table): modded keys only, positive prices only. Persisted in the book — an import is a book fact, not host config. */
+    public void setImportedBasis(Map<String, Double> table) {
+        importedBasis.clear();
+        if (table != null) table.forEach((k, v) -> {
+            String key = ItemKeys.keyOf(k);
+            if (ItemKeys.isModdedKey(key) && v != null && v > 0) importedBasis.put(key, v);
+        });
+    }
+
+    public Map<String, Double> importedBasis() { return Map.copyOf(importedBasis); }
+
+    public void markDivinityImported(long stampMillis) { divinityImportStamp = stampMillis; }
+
+    public long divinityImportStamp() { return divinityImportStamp; }
+
+    /**
+     * STANDALONE BOOT SEEDING (§M16): players the balance book
+     * knows (an import, or the mirroring era's sweeps) who hold
+     * no live account get one — live := balance book + any
+     * outage-ledger remainder, the ledger folding in exactly as
+     * a promotion seed folds it. Returns how many accounts were
+     * seeded. Idempotent: seeded players hold live accounts, so
+     * a second boot seeds nobody new.
+     */
+    public int seedStandaloneAccounts() {
+        int seeded = 0;
+        for (UUID id : allPlayerIds()) {
+            PlayerShard s = shard(id);
+            if (s.liveAccount) continue;
+            if (s.balanceStamp <= 0 && s.ledger <= 0) continue;
+            s.live = s.balance + s.ledger;
+            s.liveAccount = true;
+            s.ledger = 0.0;
+            s.settledPeriods.clear();
+            saveShard(id, s);
+            seeded++;
+        }
+        return seeded;
     }
 
     // ------------------------------------------------------------ §51 outage state (market-wide)
@@ -758,6 +806,8 @@ public final class SharedMarketStore {
         }
         m.put("trade-log", log);
         m.put("reference-prices", new LinkedHashMap<>(referencePrices));
+        m.put("imported-basis", new LinkedHashMap<>(importedBasis));
+        m.put("divinity-import-stamp", divinityImportStamp);
         m.put("price-overrides", new LinkedHashMap<>(priceOverrides));
         m.put("book-seeded", bookSeeded);
         m.put("default-reference-price", defaultReferencePrice);
@@ -774,6 +824,8 @@ public final class SharedMarketStore {
         shadow.clear();
         tradeLog.clear();
         referencePrices.clear();
+        importedBasis.clear();
+        divinityImportStamp = 0;
         priceOverrides.clear();
         bookSeeded = false;
         referenceShadow.clear();
@@ -820,6 +872,10 @@ public final class SharedMarketStore {
         if (m.get("reference-prices") instanceof Map<?, ?> rm) {
             rm.forEach((k, v) -> { if (k instanceof String ks && v instanceof Number vn) referencePrices.put(ks, vn.doubleValue()); });
         }
+        if (m.get("imported-basis") instanceof Map<?, ?> im) {
+            im.forEach((k, v) -> { if (k instanceof String ks && v instanceof Number vn) importedBasis.put(ks, vn.doubleValue()); });
+        }
+        divinityImportStamp = m.get("divinity-import-stamp") instanceof Number n ? n.longValue() : 0;
         if (m.get("price-overrides") instanceof Map<?, ?> om) {
             om.forEach((k, v) -> { if (k instanceof String ks && v instanceof Number vn) priceOverrides.put(ks, vn.doubleValue()); });
         }
@@ -854,7 +910,7 @@ public final class SharedMarketStore {
      * the book encoding reads. List elements already arrive as
      * Maps from SnakeYAML; sections are converted recursively.
      */
-    static Map<String, Object> toPlainMap(org.bukkit.configuration.ConfigurationSection section) {
+    public static Map<String, Object> toPlainMap(org.bukkit.configuration.ConfigurationSection section) {
         Map<String, Object> out = new LinkedHashMap<>();
         for (String k : section.getKeys(false)) {
             if (section.isConfigurationSection(k)) {

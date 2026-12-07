@@ -55,6 +55,8 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
     private final RebuildManager rebuilds;
     private final Map<UUID, Pending> pending = new HashMap<>();
     private java.util.function.Consumer<Player> guiOpener;
+    private java.util.function.Function<Boolean, MarketService.ImportResult> importer;
+    private MailCommands mailCommands;
 
     public MarketCommands(ArgutusMarket plugin, MarketService service, RebuildManager rebuilds) {
         this.plugin = plugin;
@@ -65,6 +67,12 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
     /** Wire the GUI hub (0.2.0): /backupmarket bare and the gui subcommand open it. Unset (tests) keeps the text-only behaviour. */
     public void setGuiOpener(java.util.function.Consumer<Player> opener) { this.guiOpener = opener; }
 
+    /** Wire the one-time Divinity import (§M16, 0.3.0): the host supplies the data source; the flag is force. */
+    public void setImporter(java.util.function.Function<Boolean, MarketService.ImportResult> importer) { this.importer = importer; }
+
+    /** Wire the mail surface (§M17, 0.3.0): /market mail|linknpub|unlinknpub delegate to it. */
+    public void setMailCommands(MailCommands mailCommands) { this.mailCommands = mailCommands; }
+
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (!(sender instanceof Player p)) {
@@ -74,6 +82,8 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
         String sub = args.length == 0 ? "balance" : args[0].toLowerCase(Locale.ROOT);
         if (sub.equals("handback")) { handback(p, label); return true; }
         if (sub.equals("status")) { status(p); return true; }
+        if (sub.equals("import")) { importDivinity(p, args, label); return true; }
+        if (mailCommands != null && mailCommands.handleMarketSub(p, label, args)) return true;
         if (sub.equals("federation")) { federationAdmin(p, args, label); return true; }
         if (sub.equals("rebuild")) { rebuild(p, args, label); return true; }
         // The GUI hub (0.2.0): /backupmarket with no args, and the
@@ -100,13 +110,17 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
     private void status(Player p) {
         p.sendMessage("§6=== Argutus Market ===");
         p.sendMessage("§7State: §f" + service.state());
+        p.sendMessage("§7Economy mode: §f" + plugin.economyModeLine());
+        p.sendMessage("§7Sync: §f" + plugin.syncStatusLine());
         p.sendMessage("§7Trading: §f" + (service.tradingEnabled()
                 ? "enabled"
                 : "OFF — mirror mode: this market mirrors and broadcasts, trading still runs through the live market"));
         if (!service.tradingEnabled() && service.state() == MarketService.State.PROMOTED) {
             p.sendMessage("§cPromoted but gated: §fthis market IS the economy (forever mode), yet trading stays off until market.trading-enabled is set true.");
         }
-        p.sendMessage("§7Economy: §f" + (service.state() == MarketService.State.PROMOTED
+        p.sendMessage("§7Economy: §f" + (service.standaloneMode()
+                ? "this market IS the economy (standalone)"
+                : service.state() == MarketService.State.PROMOTED
                 ? "this market IS the economy (forever mode)"
                 : service.economyLive() ? "DivinityEconomy live" : "DivinityEconomy DOWN"));
         p.sendMessage("§7Nostr: §f" + plugin.marketNpub());
@@ -188,6 +202,33 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
             RebuildManager.Outcome o = rebuilds.promoteCandidate(p.getName(), System.currentTimeMillis());
             p.sendMessage((o.ok() ? "§a" : "§c") + o.message());
         }
+    }
+
+    /** /market import divinity [force] — the one-time import (§M16). Admin, two-step like every act that moves state. */
+    private void importDivinity(Player p, String[] args, String label) {
+        if (!p.hasPermission("argutusmarket.admin")) { p.sendMessage("§cThe Divinity import is an admin act."); return; }
+        if (args.length < 2 || !args[1].equalsIgnoreCase("divinity")) {
+            p.sendMessage("§eUsage: /" + label + " import divinity [force] — seed this market's books from DivinityEconomy's data, once.");
+            return;
+        }
+        if (importer == null) { p.sendMessage("§cThe import is not configured on this server."); return; }
+        boolean force = args.length >= 3 && args[2].equalsIgnoreCase("force");
+        String action = force ? "import-divinity-force" : "import-divinity";
+        if (!confirmArmed(p, action, "", 0)) {
+            p.sendMessage(force
+                    ? "§eFORCE-import from DivinityEconomy? Its tables and userdata balances overwrite the books wholesale. Run /" + label + " import divinity force again to confirm."
+                    : "§eImport DivinityEconomy's prices and balances into this market's books? This is the one-time seed — it refuses if the books already hold player money. Run /" + label + " import divinity again to confirm.");
+            return;
+        }
+        pending.remove(p.getUniqueId());
+        var res = importer.apply(force);
+        if (!res.ok()) { p.sendMessage("§cImport refused: " + res.refusal()); return; }
+        p.sendMessage("§aImport complete: §f" + res.priceEntries() + " item prices, " + res.enchantEntries()
+                + " enchant prices, " + res.balances() + " player balances.");
+        if (!res.balancesRead()) {
+            p.sendMessage("§eNote: Divinity's userdata balances were not readable in YAML form — prices were imported; balances were not. (Players' money is wherever Divinity kept it; check its storage before removing it.)");
+        }
+        p.sendMessage("§7DivinityEconomy is not read again unless an admin imports again.");
     }
 
     private void balance(Player p) {
@@ -336,10 +377,14 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         List<String> out = new ArrayList<>();
         if (args.length == 1) {
-            for (String s : List.of("balance", "status", "price", "buy", "sell", "gui", "handback", "rebuild"))
+            for (String s : List.of("balance", "status", "price", "buy", "sell", "gui", "handback", "rebuild", "import", "mail", "linknpub", "unlinknpub"))
                 if (s.startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(s);
         } else if (args.length == 2 && args[0].equalsIgnoreCase("rebuild")) {
             if ("promote".startsWith(args[1].toLowerCase(Locale.ROOT))) out.add("promote");
+        } else if (args.length == 2 && args[0].equalsIgnoreCase("import")) {
+            if ("divinity".startsWith(args[1].toLowerCase(Locale.ROOT))) out.add("divinity");
+        } else if (args.length == 3 && args[0].equalsIgnoreCase("import")) {
+            if ("force".startsWith(args[2].toLowerCase(Locale.ROOT))) out.add("force");
         } else if (args.length == 2 && (args[0].equalsIgnoreCase("price") || args[0].equalsIgnoreCase("buy") || args[0].equalsIgnoreCase("sell"))) {
             // Offer the tradeable keys this state may trade — everything except
             // while MIRRORING, where only modded keys trade here (§51.7).
