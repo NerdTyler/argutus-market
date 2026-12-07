@@ -188,7 +188,7 @@ price-book:
   default-reference-price: 1.0     # SCRAP value for UNLISTED modded items — deliberately ungenerous: a floor to start from, not a price
 
 backup-market:
-  daily-sell-cap: 400              # §51: max ledger credit one player can earn selling into the backup per day
+  daily-sell-cap: 400              # §51/§M22: max BACKUP-CREDIT (outage IOU) one player can earn selling into the backup per day. Backup-credit sales ONLY — real-money sales are never capped by it and never count toward it
   max-qty: 640                     # §51: per-trade quantity cap on buys and sells
 
 xp-market:

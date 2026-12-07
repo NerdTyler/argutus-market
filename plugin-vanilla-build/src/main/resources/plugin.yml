@@ -1,5 +1,5 @@
 name: ArgutusMarket
-version: 0.4.1
+version: 0.4.2
 main: com.argutus.market.ArgutusMarket
 api-version: '1.21'
 author: Gord (for Argutus Gaming)

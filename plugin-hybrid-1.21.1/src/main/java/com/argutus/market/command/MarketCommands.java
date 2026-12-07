@@ -4,6 +4,7 @@ import com.argutus.market.ArgutusMarket;
 import com.argutus.market.logic.AmountWords;
 import com.argutus.market.logic.ItemAliases;
 import com.argutus.market.logic.ItemKeys;
+import com.argutus.market.logic.ItemResolve;
 import com.argutus.market.service.MarketService;
 import com.argutus.market.service.RebuildManager;
 import org.bukkit.Material;
@@ -79,12 +80,37 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
     /** Wire Divinity's alias table (§M20): item arguments resolve shorthand names through it, canonical first. */
     public void setItemAliases(ItemAliases aliases) { this.aliases = aliases == null ? ItemAliases.empty() : aliases; }
 
-    /** Resolve a typed item argument to its book key (§M20 — GAP-21): canonical first, the alias table second. */
-    String resolveItemKey(String arg) {
+    /** Resolve a typed item argument (§M20 — GAP-21; §M22): the canonical full key first, the alias table second, the BARE PATH last (logic/ItemResolve) — and an ambiguous path refuses, naming the candidates. */
+    ItemResolve.Resolution resolveItem(String arg) {
         String key = ItemKeys.keyOf(arg);
-        if (isKnownKey(key)) return key;
-        String aliased = aliases.resolveItemKey(arg);
-        return aliased != null ? aliased : key;
+        boolean known = isKnownKey(key);
+        String aliased = known ? null : aliases.resolveItemKey(arg);
+        return ItemResolve.resolve(arg, key, known, aliased, itemCandidateKeys());
+    }
+
+    /** The bare-path candidate set: the book's keys, minus the XP and enchant keys (other desks' items, never this door's). */
+    private List<String> itemCandidateKeys() {
+        List<String> out = new ArrayList<>();
+        for (String key : service.store().tradeableKeys()) {
+            if (MarketService.isXpKey(key) || MarketService.isEnchantKey(key)) continue;
+            out.add(key);
+        }
+        return out;
+    }
+
+    String resolveItemKey(String arg) {
+        var r = resolveItem(arg);
+        return r.resolved() ? r.key() : ItemKeys.keyOf(arg);
+    }
+
+    /** A door's key: the resolved key, or null after sending the ambiguity refusal. An unknown token keeps today's shape (the keyOf form, refused downstream as before). */
+    private String keyOrRefuse(CommandSender sender, String arg) {
+        var r = resolveItem(arg);
+        if (r.ambiguous()) {
+            sender.sendMessage("§c" + ItemResolve.ambiguityText(arg, r.candidates()));
+            return null;
+        }
+        return r.resolved() ? r.key() : ItemKeys.keyOf(arg);
     }
 
     private boolean isKnownKey(String key) {
@@ -293,7 +319,8 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
 
     private void price(Player p, String[] args, String label) {
         if (args.length < 2) { p.sendMessage("§eUsage: /" + label + " info <item>"); return; }
-        String key = resolveItemKey(args[1]);
+        String key = keyOrRefuse(p, args[1]);
+        if (key == null) return;
         String gate = service.itemGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
         Double quote = service.bookQuote(key);
@@ -305,7 +332,8 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
 
     private void buy(Player p, String[] args, String label) {
         if (args.length < 3) { p.sendMessage("§eUsage: /" + label + " buy <item> <qty|max>"); return; }
-        String key = resolveItemKey(args[1]);
+        String key = keyOrRefuse(p, args[1]);
+        if (key == null) return;
         String gate = service.itemGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
         // §M20 (GAP-23): the legacy door speaks the same amount language —
@@ -350,7 +378,8 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
             echoTail = "hand";
         } else {
             if (args.length < 3) { p.sendMessage("§eUsage: /" + label + " sell <item> <qty|max|all> | sell hand"); return; }
-            key = resolveItemKey(args[1]);
+            key = keyOrRefuse(p, args[1]);
+            if (key == null) return;
             if (VariantItems.create(key, 1) == null && !ItemKeys.isModdedKey(key)) { p.sendMessage("§cUnknown item: " + args[1]); return; }
             // §M20 (GAP-23): max/all resolve against the ELIGIBLE held count
             // through the shared AmountWords parser — the refusal from the
@@ -470,12 +499,12 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
             // Offer the tradeable keys this state may trade — everything except
             // while MIRRORING, where only modded keys trade here (§51.7).
             boolean mirroring = service.state() == MarketService.State.MIRRORING;
-            String pre = args[1].toUpperCase(Locale.ROOT);
             for (String key : service.store().tradeableKeys()) {
                 if (MarketService.isXpKey(key)) continue; // internal — never an item surface (§M12)
                 if (MarketService.isEnchantKey(key)) continue; // enchants have their own desk (§M15)
                 if (mirroring && !ItemKeys.isModdedKey(key)) continue;
-                if (key.toUpperCase(Locale.ROOT).startsWith(pre)) out.add(key);
+                // §M22: a prefix of the full key OR of its bare path completes; the FULL key is what's inserted.
+                if (ItemResolve.completes(args[1], key)) out.add(key);
             }
             if (args[0].equalsIgnoreCase("sell") && "hand".startsWith(args[1].toLowerCase(Locale.ROOT))) out.add("hand");
         } else if (args.length == 3 && args[0].equalsIgnoreCase("buy")) {

@@ -87,6 +87,12 @@ class ParityClosureTest {
         FakeEconomyPort port = new FakeEconomyPort();
         MarketService s = mirroringWithBook(port);
         UUID player = UUID.randomUUID();
+        // §M22: the daily cap's slicing is a BACKUP-CREDIT behaviour,
+        // so this runs in OUTAGE — in MIRRORING (real money) the same
+        // judgement now passes whole (DailySellCapScopeTest).
+        port.live = false;
+        s.evaluate(T0 + 1);
+        assertEquals(MarketService.State.OUTAGE, s.state());
         // 10 units valued at 1000 total against the 400/day cap: the
         // judge slices to the units the cap affords at the same average.
         var j = s.judgeSellPriced(player, "OAK_LOG", 10, 1000.0, 100);
