@@ -5,7 +5,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.argutus</groupId>
     <artifactId>ArgutusMarket</artifactId>
-    <version>0.4.0</version>
+    <version>0.4.1</version>
     <packaging>jar</packaging>
     <name>ArgutusMarket</name>
     <description>The market layer standalone - its own price book and economy, cross-server by Nostr relay sync, with cross-server mail (a faithful port of ArgutusNPCs SPEC 50/51/51.7; DivinityEconomy is an optional one-time import source only)</description>

@@ -64,6 +64,19 @@ market:
   # the conflict. Set this TRUE only deliberately, at migration
   # time, to register over the existing provider.
   take-over-economy: false
+  # MODDED-ITEM REGISTRY SCAN (§M21, 0.4.1): the book is
+  # seeded from DivinityEconomy's tables, and Divinity is a
+  # vanilla plugin — its tables name no modded item, so on a
+  # modded (hybrid) server every mod item starts with no book
+  # entry. The scan walks this server's item registry and
+  # seeds a book entry for every non-vanilla item the book
+  # does not already carry (and no admin has banned), at the
+  # seed price below. It NEVER overwrites an existing price.
+  # It runs once at startup when scan-modded-on-startup is on
+  # (on a vanilla server it provably adds nothing) and on
+  # demand via /market scan (admin, player or console).
+  modded-seed-price: 1.0
+  scan-modded-on-startup: true
   # CROSS-SERVER SYNC TRANSPORT (§M16):
   #   nostr  — market instances replicate through the signed
   #     receipt stream on the relays under nostr.relays (your
