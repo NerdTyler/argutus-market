@@ -3,6 +3,7 @@ package com.argutus.market.service;
 import com.argutus.market.economy.EconomyPort;
 import com.argutus.market.event.EventLogPort;
 import com.argutus.market.event.MarketEvent;
+import com.argutus.market.logic.PriceMath;
 import com.argutus.market.store.SharedMarketStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -130,12 +131,15 @@ class EnchantMarketTest {
 
         var j = s.judgeEnchantBuy(a, SHARP, 2, 3, 5);
         assertTrue(j.ok());
-        assertEquals(50.0, j.unitPrice(), EPS);
-        assertEquals(100.0, j.total(), EPS);
+        // §M23 (0.4.3): settlement integrates the curve — buying 2 levels from the
+        // 100-seed shadow costs ∫₉₈¹⁰⁰, not 2 × the flat 50 quote (pre-0.4.3 shape).
+        double buyTotal = PriceMath.integratedTotal(50, 100, 98, 100, 0.5);
+        assertEquals(buyTotal / 2, j.unitPrice(), EPS);
+        assertEquals(buyTotal, j.total(), EPS);
         assertFalse(j.realMoney()); // outage money is ledger money
         var out = s.executeEnchantBuy(a, "A", SHARP, 2, 3, 5, 100, T0 + 2_000);
         assertTrue(out.ok());
-        assertEquals(400.0, s.store().ledgerBalance(a), EPS);
+        assertEquals(500.0 - buyTotal, s.store().ledgerBalance(a), EPS);
         assertEquals(98.0, s.store().shadowQty(SHARP), EPS); // the buy drew the book down
 
         double unitAfter = s.sellUnit(SHARP);
@@ -143,9 +147,11 @@ class EnchantMarketTest {
         assertTrue(js.ok());
         var sold = s.executeEnchantSellMoney(a, "A", SHARP, 2, 100, T0 + 3_000);
         assertTrue(sold.ok());
-        assertEquals(400.0 + 2 * unitAfter, s.store().ledgerBalance(a), EPS);
+        // §M23: the sell back over the same shadow interval pays exactly what the buy
+        // cost — the ledger closes the round trip at the 500 it started with.
+        assertEquals(500.0, s.store().ledgerBalance(a), EPS);
         assertEquals(100.0, s.store().shadowQty(SHARP), EPS); // the sell restocked the book
-        assertEquals(2 * unitAfter, s.store().soldToday(a, 100), EPS);
+        assertEquals(sold.total(), s.store().soldToday(a, 100), EPS);
         assertEquals(2, s.store().tradeLog().size());
         assertTrue(log.events.stream().anyMatch(e -> e.type().equals(MarketEvent.TRADE_BUY) && SHARP.equals(e.data().get("item"))));
         assertTrue(log.events.stream().anyMatch(e -> e.type().equals(MarketEvent.TRADE_SELL) && SHARP.equals(e.data().get("item"))));
@@ -163,7 +169,7 @@ class EnchantMarketTest {
         assertFalse(beyond.ok());
         assertTrue(beyond.refusal().contains("all-or-nothing"));
         assertFalse(s.executeEnchantBuy(a, "A", SHARP, 2, 4, 5, 100, T0 + 1).ok());
-        // Insufficient funds (2 levels cost 100, the ledger holds 60).
+        // Insufficient funds (2 levels cost ≈100.5 integrated, the ledger holds 60).
         assertFalse(s.judgeEnchantBuy(a, SHARP, 2, 0, 5).ok());
         // Not on the item, and more levels than the item carries.
         assertFalse(s.judgeEnchantSell(a, SHARP, 1, 0, 100).ok());
@@ -190,7 +196,10 @@ class EnchantMarketTest {
         assertTrue(j.qty() < 20); // the 400/day cap binds (unit price ~50)
         assertTrue(j.qty() * unit <= 400.0 + EPS);
         assertTrue((j.qty() + 1) * unit > 400.0 - EPS);
-        assertEquals(j.qty() * unit, j.total(), EPS);
+        // §M23 (0.4.3): the sliced quantity is unchanged; the settled total walks the
+        // curve, so it lands just under the flat slice total — still within the cap.
+        assertEquals(PriceMath.integratedTotal(50, 100, 100, 100 + j.qty(), 0.5), j.total(), EPS);
+        assertTrue(j.total() <= 400.0 + EPS);
     }
 
     // ------------------------------------------------------------ the gate + forever mode
@@ -228,7 +237,8 @@ class EnchantMarketTest {
         var out = s.executeEnchantBuy(a, "A", SHARP, 2, 0, 5, 100, T0 + 30);
         assertTrue(out.ok());
         assertTrue(out.realMoney());
-        assertEquals(900.0, port.balance(a), EPS);
+        // §M23 (0.4.3): the buy settles for the curve integral ∫₉₈¹⁰⁰ (≈100.51), not 2 × 50 flat.
+        assertEquals(1000.0 - PriceMath.integratedTotal(50, 100, 98, 100, 0.5), port.balance(a), EPS);
     }
 
     // ------------------------------------------------------------ cross-server

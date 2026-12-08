@@ -547,6 +547,67 @@ public final class MarketService {
         return q == null ? null : BackupMarketMath.playerSellUnit(q, economy.sellScale());
     }
 
+    // ------------------------------------------------------------ §M23 curve-integrated settlement (0.4.3)
+
+    /**
+     * The §M23 settlement total for trading {@code qty} units of
+     * {@code key} BEFORE the economy port's scale: the integral
+     * of the item's own anchored curve over the shadow travel
+     * the trade causes — a sell adds the full quantity to the
+     * shadow, a buy draws it down by the full traded quantity
+     * (the curve below the book's display floor is real scarcity
+     * pricing; the shadow itself still lands on the floor in the
+     * store exactly as before — only settlement reads deeper).
+     * Each successive unit settles at the price the units before
+     * it pushed the curve to, so a round trip over the same
+     * shadow interval costs exactly what it pays: the pre-0.4.3
+     * flat settlement (whole quantity at the pre-trade quote,
+     * shadow moving only after payment) minted the difference,
+     * repeatably (audit B1). Null exactly when the book cannot
+     * price the key — the same condition bookQuote answers null
+     * for, the federation trend overlay aside (follow mode's
+     * bounded display adjustment is not integrated; federation
+     * pricing is inert in the shipped configuration).
+     */
+    private Double curveTotal(String key, int qty, boolean buy) {
+        if (qty <= 0) return 0.0;
+        SharedMarketStore.Curve c = store.curve(key);
+        if (c == null) return null;
+        double to = buy ? c.shadowQty() - qty : c.shadowQty() + qty;
+        return PriceMath.integratedTotal(c.anchorPrice(), c.anchorQty(), c.shadowQty(), to, c.elasticity());
+    }
+
+    /** A buy's settlement total with the port's buy scale applied — the curve total, or the flat quote total where the book has no curve (defensive; a non-null quote implies a curve). */
+    private double buySettlementTotal(String key, int qty, double quote) {
+        Double settled = curveTotal(key, qty, true);
+        return settled != null ? settled * economy.buyScale()
+                : qty * BackupMarketMath.playerBuyUnit(quote, economy.buyScale());
+    }
+
+    /** A sell's settlement total with the port's sell scale applied — the curve total, or the flat quote total where the book has no curve (defensive; a non-null quote implies a curve). */
+    private double sellSettlementTotal(String key, int qty, double quote) {
+        Double settled = curveTotal(key, qty, false);
+        return settled != null ? settled * economy.sellScale()
+                : qty * BackupMarketMath.playerSellUnit(quote, economy.sellScale());
+    }
+
+    /**
+     * The §M23 ratio between the curve-integrated average unit
+     * and the flat pre-trade quote for a sell of {@code qty}:
+     * durability-valued (priced) sells scale their caller's
+     * total by it, so the per-unit durability proportions the
+     * caller valued survive untouched while the quantity impact
+     * is priced in. The port's sell scale cancels in the ratio
+     * (it multiplies both totals). 1.0 when the book cannot
+     * price the key or the quote is not positive.
+     */
+    private double sellCurveRatio(String key, int qty, double quote) {
+        if (qty <= 0 || quote <= 0) return 1.0;
+        Double settled = curveTotal(key, qty, false);
+        if (settled == null) return 1.0;
+        return settled / (qty * quote);
+    }
+
     /** The balance the /market balance door reports, per state. */
     public double displayedBalance(UUID player) {
         return switch (state) {
@@ -569,8 +630,8 @@ public final class MarketService {
         if (quote == null) return Judgement.refuse(key + " is not traded here (no snapshot entry, no reference basis).");
         int qty = BackupMarketMath.buyQtyBounded(Math.min(wantQty, settings.maxQty()), store.shadowQty(key));
         if (qty <= 0) return Judgement.refuse("The book holds no " + key + " stock right now.");
-        double unit = BackupMarketMath.playerBuyUnit(quote, economy.buyScale());
-        double total = qty * unit;
+        double total = buySettlementTotal(key, qty, quote); // §M23: the quantity's own price impact is priced in
+        double unit = total / qty; // the settled average unit (the marginal quote is buyUnit's display)
         boolean real = realMoneyLeg();
         double balance = real ? economy.balance(player) : store.ledgerBalance(player);
         if (real ? balance + 1e-9 < total : !BackupMarketMath.canDebit(balance, total)) {
@@ -622,7 +683,8 @@ public final class MarketService {
         double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
         qty = BackupMarketMath.sellQtyUnderCap(qty, unit, dailySellCapHeadroom(player, day));
         if (qty <= 0) return Judgement.refuse("Daily sell cap reached (" + fmt(settings.dailySellCap()) + " credit/day). Try again tomorrow.");
-        return new Judgement(true, null, qty, unit, qty * unit, realMoneyLeg());
+        double total = sellSettlementTotal(key, qty, quote); // §M23: cap slicing above is unchanged; the settled total walks the curve
+        return new Judgement(true, null, qty, total / qty, total, realMoneyLeg());
     }
 
     /**
@@ -650,7 +712,8 @@ public final class MarketService {
         if (avg <= 0) return Judgement.refuse("Those are too damaged to sell — the market pays nothing for them.");
         int capped = BackupMarketMath.sellQtyUnderCap(qty, avg, dailySellCapHeadroom(player, day));
         if (capped <= 0) return Judgement.refuse("Daily sell cap reached (" + fmt(settings.dailySellCap()) + " credit/day). Try again tomorrow.");
-        return new Judgement(true, null, capped, avg, capped * avg, realMoneyLeg());
+        double ratio = sellCurveRatio(key, capped, quote); // §M23: durability proportions kept, quantity impact priced in
+        return new Judgement(true, null, capped, avg * ratio, capped * avg * ratio, realMoneyLeg());
     }
 
     /**
@@ -665,7 +728,7 @@ public final class MarketService {
         Double quote = bookQuote(key);
         if (quote == null) return TradeOutcome.refuse(key + " is not traded here.");
         if (qty <= 0 || total < 0) return TradeOutcome.refuse("Nothing to sell.");
-        double credit = total;
+        double credit = total * sellCurveRatio(key, qty, quote); // §M23: the one scaling point every priced/flat sell settles through
         double unit = qty > 0 ? credit / qty : 0;
         boolean real = realMoneyLeg();
         if (real) {
@@ -697,7 +760,10 @@ public final class MarketService {
      * {@code qty} units at the book's flat sell unit — the
      * priced core (§M20) with the total derived from the
      * quote, so flat and valued sells share one money path,
-     * one trade log shape, one event shape.
+     * one trade log shape, one event shape. The flat total
+     * handed to the core is pre-impact: the core's §M23 curve
+     * ratio scales it to the integrated settlement, so this
+     * path and the valued path settle identically per unit.
      */
     public TradeOutcome executeSellMoney(UUID player, String playerName, String key, int qty, long day, long nowMillis) {
         String gate = tradingRefusal();
@@ -1021,8 +1087,8 @@ public final class MarketService {
         if (points <= 0) return Judgement.refuse("Amount must be positive.");
         if (points > settings.maxQty()) return Judgement.refuse("At most " + settings.maxQty() + " XP per trade.");
         if (store.shadowQty(XP_KEY) < points) return Judgement.refuse("The book holds only " + (long) Math.floor(store.shadowQty(XP_KEY)) + " XP right now.");
-        double unit = BackupMarketMath.playerBuyUnit(quote, economy.buyScale());
-        double total = points * unit;
+        double total = buySettlementTotal(XP_KEY, points, quote); // §M23
+        double unit = total / points;
         boolean real = realMoneyLeg();
         double balance = real ? economy.balance(player) : store.ledgerBalance(player);
         if (balance + 1e-9 < total) {
@@ -1064,8 +1130,8 @@ public final class MarketService {
         if (points <= 0) return Judgement.refuse("Amount must be positive.");
         if (points > settings.maxQty()) return Judgement.refuse("At most " + settings.maxQty() + " XP per trade.");
         if (playerXpPoints < points) return Judgement.refuse("You hold " + playerXpPoints + " XP — not enough to sell " + points + ".");
-        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
-        double credit = points * unit;
+        double credit = sellSettlementTotal(XP_KEY, points, quote); // §M23
+        double unit = credit / points;
         double headroom = dailySellCapHeadroom(player, day);
         if (credit > headroom + 1e-9) return Judgement.refuse("That sale would pass the daily sell cap (" + fmt(settings.dailySellCap()) + " credit/day) — XP sales are all-or-nothing.");
         return new Judgement(true, null, points, unit, credit, realMoneyLeg());
@@ -1077,8 +1143,8 @@ public final class MarketService {
         if (gate != null) return TradeOutcome.refuse(gate);
         Double quote = xpQuote();
         if (quote == null) return TradeOutcome.refuse("Experience is not priced in the book right now.");
-        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
-        double credit = points * unit;
+        double credit = sellSettlementTotal(XP_KEY, points, quote); // §M23
+        double unit = points > 0 ? credit / points : BackupMarketMath.playerSellUnit(quote, economy.sellScale());
         boolean real = realMoneyLeg();
         if (real) {
             if (!economy.deposit(player, credit)) return TradeOutcome.refuse("The payment failed — sale cancelled, XP returned.");
@@ -1205,8 +1271,8 @@ public final class MarketService {
         if (store.shadowQty(key) < levels) {
             return Judgement.refuse("The book holds only " + (long) Math.floor(store.shadowQty(key)) + " levels of " + key + " right now.");
         }
-        double unit = BackupMarketMath.playerBuyUnit(quote, economy.buyScale());
-        double total = levels * unit;
+        double total = buySettlementTotal(key, levels, quote); // §M23
+        double unit = total / levels;
         boolean real = realMoneyLeg();
         double balance = real ? economy.balance(player) : store.ledgerBalance(player);
         if (real ? balance + 1e-9 < total : !BackupMarketMath.canDebit(balance, total)) {
@@ -1259,7 +1325,8 @@ public final class MarketService {
         double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
         qty = BackupMarketMath.sellQtyUnderCap(qty, unit, dailySellCapHeadroom(player, day));
         if (qty <= 0) return Judgement.refuse("Daily sell cap reached (" + fmt(settings.dailySellCap()) + " credit/day). Try again tomorrow.");
-        return new Judgement(true, null, qty, unit, qty * unit, realMoneyLeg());
+        double total = sellSettlementTotal(key, qty, quote); // §M23: cap slicing above is unchanged; the settled total walks the curve
+        return new Judgement(true, null, qty, total / qty, total, realMoneyLeg());
     }
 
     /** Execute an enchant sell's money + book side for exactly {@code levels} — the caller strips the levels first and restores them on refusal (the items order). */
@@ -1268,8 +1335,8 @@ public final class MarketService {
         if (gate != null) return TradeOutcome.refuse(gate);
         Double quote = bookQuote(key);
         if (quote == null) return TradeOutcome.refuse(key + " is not traded here.");
-        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
-        double credit = levels * unit;
+        double credit = sellSettlementTotal(key, levels, quote); // §M23
+        double unit = levels > 0 ? credit / levels : BackupMarketMath.playerSellUnit(quote, economy.sellScale());
         boolean real = realMoneyLeg();
         if (real) {
             if (!economy.deposit(player, credit)) {

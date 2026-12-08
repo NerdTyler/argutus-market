@@ -228,6 +228,34 @@ public final class SharedMarketStore {
         return PriceMath.mimicPrice(anchor, p.quantity(), qty, p.elasticity());
     }
 
+    /** The anchored curve one key trades on: anchor price, anchor quantity, elasticity, and the CURRENT shadow quantity. */
+    public record Curve(double anchorPrice, double anchorQty, double elasticity, double shadowQty) {}
+
+    /**
+     * The curve parameters {@link #mimicPrice} evaluates for one
+     * key — the identical anchor selection (an admin override
+     * re-anchors the snapshot entry; modded keys ride their
+     * reference basis at the reference seed/elasticity) — exposed
+     * so settlement can integrate the very curve a quote came
+     * from (§M23, 0.4.3). Null exactly when mimicPrice is null.
+     */
+    public synchronized Curve curve(String itemKey) {
+        if (ItemKeys.isModdedKey(itemKey)) {
+            Double basis = referenceBasis(itemKey);
+            if (basis == null) return null;
+            return new Curve(basis, REFERENCE_SEED_QTY, REFERENCE_ELASTICITY,
+                    referenceShadow.getOrDefault(itemKey, REFERENCE_SEED_QTY));
+        }
+        Snapshot s = latest();
+        if (s == null) return null;
+        PricePoint p = s.entries().get(itemKey);
+        if (p == null) return null;
+        ensureShadowSeeded();
+        Double override = priceOverrides.get(itemKey);
+        double anchor = override != null ? override : p.price();
+        return new Curve(anchor, p.quantity(), p.elasticity(), shadow.getOrDefault(itemKey, p.quantity()));
+    }
+
     /** Shadow stock on hand for one item key (0 when unknown) — buys are bounded by it. Modded keys read the reference shadow (seeded until traded). */
     public synchronized double shadowQty(String itemKey) {
         if (ItemKeys.isModdedKey(itemKey)) {

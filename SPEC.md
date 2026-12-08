@@ -1177,3 +1177,89 @@ GUI hub parses no typed item names (it renders the book
 as a grid), and the %de_*% placeholder resolver is an
 operator-config surface, not a player door — both
 deliberately untouched.
+
+## §M23 Curve-integrated settlement — the money-printer fix (0.4.3)
+
+Audit B1 (2026-12-07, CRITICAL): in standalone mode — the
+shipped default — every trade settled its whole quantity at
+the PRE-TRADE quote, and the shadow moved only after payment.
+With buy/sell scales both 1.0, a sell→buyback round trip over
+the same items profited ≈4,047 per 640-unit cycle at the
+reference seed, repeatable forever: the economy did not
+conserve money across a trade cycle. Tyler's ruling
+(2026-12-08): price the impact INTO the trade, and hold the
+fix to a conservation test — the sum of balances after a
+closed cycle must equal the sum before, faucets aside.
+
+**The settlement rule.** A trade of n units settles for the
+integral of the item's own anchored curve over the shadow
+travel the trade causes: ∫ anchorPrice × (anchorQty/q)^e dq
+from the current shadow to the post-trade shadow (a sell
+adds n; a buy draws n down — the curve below the book's
+display floor is real scarcity pricing, so a book-draining
+buy prices its full quantity; the shadow itself still lands
+on the floor in the store, exactly as before). Each
+successive unit settles at the price the units before it
+pushed the curve to. After the trade the shadow price lands
+where it always landed: the curve, its anchors, its
+elasticity and the shadow's movement are UNCHANGED — only
+settlement math changed. The port scales (buy/sell) still
+multiply the settled total, so a declared spread remains a
+real sink; at the standalone 1.0/1.0 scales a round trip over
+the same interval nets exactly zero, and the round-trip
+"loss" versus the old flat pricing is the slippage the
+trader now eats on their own trade — the difference the old
+code minted is simply never created.
+
+**The seams.** `logic/PriceMath.integratedTotal` is the pure
+integral (log form at e=1, flat at e=0/degenerate anchors,
+finite to a zero shadow for e<1). `store/SharedMarketStore
+.curve(key)` exposes the identical anchor selection
+`mimicPrice` evaluates — admin override → snapshot entry;
+reference basis at the reference seed/elasticity for modded
+keys — plus the current shadow, so settlement integrates the
+very curve a quote came from. In `service/MarketService`
+every judge/execute settles through it: `judgeBuy` (and
+`executeBuy`, which re-judges), `judgeSell`,
+`executeSellMoney`, the XP desk (`judgeXpBuy`/
+`executeXpBuy`, `judgeXpSell`/`executeXpSellMoney`) and the
+enchant desk (`judgeEnchantBuy`/`executeEnchantBuy`,
+`judgeEnchantSell`/`executeEnchantSellMoney`). A judgement's
+unit price is now the settled AVERAGE unit (marginal quotes
+remain what `buyUnit`/`sellUnit` display). Durability-valued
+(priced) sells keep their per-unit proportions: the priced
+core `executeSellPriced` — the one scaling point flat sells
+also settle through, via `executeSellMoney` — scales the
+caller's total by the ratio (integrated average ÷ flat
+quote) at the executed quantity, and `judgeSellPriced`
+applies the same ratio at the judged quantity, so confirm
+and execution agree whenever the shadow hasn't moved
+between them.
+
+**What did NOT change.** The daily sell cap's slicing
+mechanics are byte-identical (judges still slice quantity
+against the flat marginal unit; the settled total of a
+sliced sale now lands under the cap instead of exactly on
+it — the cap is a maximum and still binds). Finding B2 (the
+aggregate cap hole) is untouched, deliberately: the executes
+gained no new cap re-checks. Player-to-player transfers,
+mail escrow, outage settlement of earned ledger balances and
+the rebuild's replay of recorded historical totals involve
+no market pricing and are untouched. The federation trend
+overlay (§M11) is a bounded display adjustment on
+`bookQuote`; settlement integrates the local book curve —
+follow mode is inert in the shipped configuration, and this
+section does not change that.
+
+**Acceptance (MintFixConservationTest, both trees).** The
+audit's worked example is dead: selling 640 at the reference
+seed settles for 3,440.59 (the integral), the buyback costs
+exactly the same, net zero. Sell→buy and buy→sell round
+trips conserve exactly (tolerance 1e-6, declared in the
+test) across items, the XP desk and the enchant desk at
+quantities 1–640; a full-drain buy→sell round trip LOSES
+the scarcity tail (≈ −190 on the audit's book); an
+interleaved two-player multi-desk sequence returns the
+total money and every shadow to their starts; under a
+0.9 sell scale the round-trip loss equals the spread on
+the sell leg to 1e-4 — the spread is the only sink.

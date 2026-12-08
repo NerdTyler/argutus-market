@@ -77,6 +77,47 @@ class PriceMathTest {
         assertEquals(0.85, PriceMath.selectReference(null, 0.85, null)); // the two-arg order, unchanged
     }
 
+    // ------------------------------------------------------------ §M23 settlement integral (0.4.3)
+
+    @Test
+    void integratedTotalMatchesTheHandComputedAuditCurve() {
+        // The audit B1 worked example: anchor price 10, anchor qty 100, elasticity 0.5,
+        // so P(q) = 100/√q. Selling 640 moves the shadow 100 → 740:
+        // ∫ = 200(√740 − √100) = 200(27.202941… − 10) = 3440.588204…
+        assertEquals(3440.588204, PriceMath.integratedTotal(10, 100, 100, 740, 0.5), 1e-4);
+        // The pre-0.4.3 flat settlement paid 640 × 10 = 6,400 for the same sale.
+        // Direction is the caller's business: the integral is the same both ways.
+        assertEquals(3440.588204, PriceMath.integratedTotal(10, 100, 740, 100, 0.5), 1e-4);
+    }
+
+    @Test
+    void integratedTotalIsFlatWhenTheCurveIsFlat() {
+        assertEquals(6400, PriceMath.integratedTotal(10, 100, 100, 740, 0), EPS);      // elasticity 0
+        assertEquals(6400, PriceMath.integratedTotal(10, 0, 100, 740, 0.5), EPS);      // degenerate anchor qty
+        assertEquals(0, PriceMath.integratedTotal(0, 100, 100, 740, 0.5), EPS);       // free stays free
+        assertEquals(0, PriceMath.integratedTotal(10, 100, 100, 100, 0.5), EPS);      // no movement, no value
+    }
+
+    @Test
+    void integratedTotalElasticityOneIsLogarithmic() {
+        // ∫₁₀₀²⁰⁰ 10 × (100/q) dq = 1000 × ln 2 = 693.147…
+        assertEquals(693.147181, PriceMath.integratedTotal(10, 100, 100, 200, 1.0), 1e-4);
+    }
+
+    @Test
+    void integratedTotalIsAdditiveAcrossTheInterval() {
+        double whole = PriceMath.integratedTotal(10, 100, 100, 740, 0.5);
+        double parts = PriceMath.integratedTotal(10, 100, 100, 300, 0.5)
+                + PriceMath.integratedTotal(10, 100, 300, 740, 0.5);
+        assertEquals(whole, parts, 1e-6);
+    }
+
+    @Test
+    void integratedTotalToAZeroShadowIsFiniteForElasticityBelowOne() {
+        // Draining the whole book: ∫₀¹⁰⁰ 100/√q dq = 200 × √100 = 2000 exactly.
+        assertEquals(2000, PriceMath.integratedTotal(10, 100, 100, 0, 0.5), 1e-6);
+    }
+
     @Test
     void resyncReseedsToTheAnchor() {
         // After trades moved the shadow, a fresh snapshot reseeds it:
