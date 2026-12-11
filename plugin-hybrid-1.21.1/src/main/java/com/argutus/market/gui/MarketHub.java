@@ -195,6 +195,8 @@ public final class MarketHub implements Listener {
             case PROMOTED -> lore.add("§7Argutus Market is now the server economy.");
             case CLOSED -> { }
         }
+        lore.add("§7Reserve fund §f" + HubGrid.fmt(service.reserveBalance(service.state() != MarketService.State.OUTAGE))
+                + " §7(buys credit it, sells debit it)");
         if (!service.tradingEnabled()) lore.add("§cTrading is OFF (mirror mode) — browsing only; trades still run through the live market.");
         return List.copyOf(lore);
     }

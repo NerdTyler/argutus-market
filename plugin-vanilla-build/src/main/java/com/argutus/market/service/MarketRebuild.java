@@ -87,6 +87,11 @@ public final class MarketRebuild {
                 double balanceAfter = Double.parseDouble(d.getOrDefault("balance-after", "0"));
                 if (!real) c.beginOutageIfNeeded(day); // the live store's gate opened the period before the trade
                 c.applyShadow(item, Double.parseDouble(d.getOrDefault("shadow-after", "0")));
+                // §M25: the reserve after-value replays exactly; old
+                // receipts carry no reserve fields and leave it at 0.
+                if (d.containsKey("reserve-after"))
+                    c.applyReserve(!"backup".equals(d.get("reserve-leg")),
+                            Double.parseDouble(d.get("reserve-after")));
                 if (real) {
                     c.applyKnownBalance(player, balanceAfter, e.timestampMillis());
                     if (c.promoted()) c.setLiveBalance(player, balanceAfter);

@@ -1344,3 +1344,41 @@ collection conserves with one withdrawal, failed/unwired
 collection refunds and the purchase stands, wilderness is
 the pre-tax trade exactly, backup-credit buys untaxed) —
 285/285 both trees (274 pre-existing + 11 new).
+
+## §M25 The market-maker reserve fund (0.4.5)
+
+No burned money (Tyler, 2026-12-11: "never let the money just
+disappear / make it go where it is meant to go"). The system
+shop's buy sink and sell mint are a deliberate pair with no
+named counterparty; the reserve names it. **Every buy's price
+leg credits the reserve; every sell's payment debits it** — all
+six executes (item buy, item sell priced core, XP buy/sell,
+enchant buy/sell), so player money + reserve is conserved
+exactly and no coin appears or disappears unnamed. The §M24
+purchase-tax leg is NOT reserve money (it already goes to its
+faction). Two signed balances, one per money leg
+(`reserve-real` / `reserve-backup` in the shared book, additive
+keys): backup-credit IOU never mixes with real coin.
+
+**Floor: none, by design.** The reserve starts at 0 and may go
+negative; a negative reserve is exactly the net coin the market
+maker has issued. A zero floor was assessed and refused: it
+would block the first sell ever (reserve starts empty), or
+require seeding the reserve with invented coin, or partial-pay
+sells — each breaks conservation, the curve, or settlement, and
+no design number may be retuned to make room for it. The
+reserve is accounting, not a gate: prices, curve, shadow,
+scales, caps and §M23 settlement math are byte-untouched, and
+the §M23 conservation acceptance stands as written (a round
+trip now also returns the reserve to its start).
+
+**Records.** TRADE_BUY/TRADE_SELL receipts gain additive
+`reserve-after` / `reserve-leg` fields; rebuild replay applies
+the recorded after-value, old receipts replay as before (reserve
+0). **Surfaces.** `/market status` and the GUI hub balance lore
+announce the reserve and the rule ("buys credit it, sells debit
+it; negative = net issued"); per-trade messages are unchanged
+(the receipt is the per-trade record). **Acceptance.**
+ReserveFundTest (buy credits / sell debits / round trip
+conserves player+reserve; sell-first goes negative unblocked;
+tax leg excluded; backup leg separate; book persistence).

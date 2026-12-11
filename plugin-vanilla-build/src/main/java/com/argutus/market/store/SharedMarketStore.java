@@ -150,6 +150,24 @@ public final class SharedMarketStore {
     private long bookMtime = -1;
     /** §M20 (0.4.0): admin-banned keys (items and enchant: keys) — Divinity's /banitem + /banenchant ALLOWED toggle. A banned key does not trade. */
     private final Set<String> bannedKeys = new LinkedHashSet<>();
+    /**
+     * §M25 (0.4.5) the market-maker RESERVE — no burned money
+     * (Tyler 2026-12-11). The system shop's buy sink and sell mint
+     * are a deliberate pair; the reserve names their counterparty:
+     * every buy's price leg CREDITS the reserve, every sell's
+     * payment DEBITS it, so player money + reserve is conserved
+     * exactly and no coin disappears or appears unnamed. Two
+     * signed balances, one per money leg (real / backup credit —
+     * IOU credit never mixes with real coin). FLOOR: none. The
+     * reserve starts at 0 and may go negative; a negative reserve
+     * is exactly the net coin the market maker has issued
+     * (sell-first is legitimate — a zero floor would block the
+     * first sell ever or retune settlement, both refused). Prices,
+     * curve, shadow and settlement math are untouched: the reserve
+     * is accounting, not a gate.
+     */
+    private double reserveReal;
+    private double reserveBackup;
     /** §M21 (0.4.1): the scanned basis — book entries the modded-item registry scan seeded (registry key → seed price). A book fact, persisted like the imported basis; the scan adds, nothing here ever overwrites. */
     private final Map<String, Double> scannedBasis = new LinkedHashMap<>();
     // per-player shards (cache; disk is the shared truth)
@@ -744,6 +762,22 @@ public final class SharedMarketStore {
         return hasBalanceBook() || outageActive;
     }
 
+    // ------------------------------------------------------------ §M25 reserve fund
+
+    /** The reserve balance for a money leg (real = every state but OUTAGE; backup = OUTAGE ledger credit). Signed; negative = net issued. */
+    public synchronized double reserveBalance(boolean real) { return real ? reserveReal : reserveBackup; }
+
+    /** Move the reserve by a signed delta (buy price leg +, sell payment -); returns the new balance. Caller saves the book. */
+    public synchronized double adjustReserve(boolean real, double delta) {
+        if (real) reserveReal += delta; else reserveBackup += delta;
+        return reserveBalance(real);
+    }
+
+    /** Rebuild application (§M9): set a leg's reserve to its recorded after-value. */
+    public synchronized void applyReserve(boolean real, double value) {
+        if (real) reserveReal = value; else reserveBackup = value;
+    }
+
     // ------------------------------------------------------------ federation (§M11): the seed marker
 
     private boolean bookSeeded;
@@ -916,6 +950,8 @@ public final class SharedMarketStore {
         m.put("outage-since", outageSinceMillis);
         m.put("promoted", promoted);
         m.put("promoted-stamp", promotedStamp);
+        m.put("reserve-real", reserveReal);
+        m.put("reserve-backup", reserveBackup);
         return m;
     }
 
@@ -936,6 +972,8 @@ public final class SharedMarketStore {
         outageSinceMillis = 0;
         promoted = false;
         promotedStamp = 0;
+        reserveReal = 0;
+        reserveBackup = 0;
         if (m == null) return;
         if (m.get("snapshots") instanceof List<?> list) {
             for (Object o : list) {
@@ -999,6 +1037,8 @@ public final class SharedMarketStore {
         outageSinceMillis = m.get("outage-since") instanceof Number n ? n.longValue() : 0;
         promoted = Boolean.TRUE.equals(m.get("promoted"));
         promotedStamp = m.get("promoted-stamp") instanceof Number n ? n.longValue() : 0;
+        reserveReal = dnum(m.get("reserve-real"));
+        reserveBackup = dnum(m.get("reserve-backup"));
     }
 
     private static double dnum(Object v) { return v instanceof Number n ? n.doubleValue() : 0; }

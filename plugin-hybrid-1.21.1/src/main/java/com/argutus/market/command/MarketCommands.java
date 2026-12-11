@@ -184,6 +184,9 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
         // instance's snapshot day, not a stale in-memory view (0.1.2).
         service.store().reloadBookIfChanged();
         var latest = service.store().latest();
+        p.sendMessage("§7Reserve fund: §f" + String.format(java.util.Locale.ROOT, "%.2f", service.reserveBalance(true))
+                + " real / " + String.format(java.util.Locale.ROOT, "%.2f", service.reserveBalance(false))
+                + " backup §7(buys credit it, sells debit it; negative = net issued)");
         p.sendMessage("§7Book: §f" + service.store().tradeableKeys().size() + " items"
                 + (latest == null ? "" : ", snapshot day " + latest.day()));
         if (service.store().outageActive()) {

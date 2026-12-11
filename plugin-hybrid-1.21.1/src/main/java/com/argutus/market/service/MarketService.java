@@ -681,6 +681,9 @@ public final class MarketService {
         return store.ledgerBalance(player);
     }
 
+    /** §M25: the market-maker reserve for a money leg — buys credit it, sells debit it; signed, no floor (negative = net issued). */
+    public double reserveBalance(boolean real) { return store.reserveBalance(real); }
+
     // ------------------------------------------------------------ trades (money cores; the command layer moves items)
 
     public Judgement judgeBuy(UUID player, String key, int wantQty) {
@@ -772,6 +775,9 @@ public final class MarketService {
                 }
             }
         }
+        // §M25: the price leg credits the reserve (the §M24 tax leg
+        // already went to its faction; it is not reserve money).
+        double reserveAfter = store.adjustReserve(j.realMoney(), j.total());
         store.shadowImport(key, j.qty());
         recordTrend(key, j.qty(), true);
         double balanceAfter = j.realMoney() ? economy.balance(player) : store.ledgerBalance(player);
@@ -786,7 +792,9 @@ public final class MarketService {
                 "qty", String.valueOf(j.qty()), "unit", EventData.num(j.unitPrice()), "total", EventData.num(j.total()),
                 "real", j.realMoney() ? "1" : "0", "day", String.valueOf(day),
                 "shadow-after", EventData.num(store.shadowQty(key)),
-                "balance-after", EventData.num(balanceAfter));
+                "balance-after", EventData.num(balanceAfter),
+                "reserve-after", EventData.num(reserveAfter),
+                "reserve-leg", j.realMoney() ? "real" : "backup");
         if (collected > 0) {
             // §M24 additive receipt fields: old readers ignore
             // them; balance-after already reflects price + fee.
@@ -866,6 +874,7 @@ public final class MarketService {
             store.ledgerCredit(player, credit);
         }
         if (!real) store.addSoldToday(player, day, credit); // §M22: only backup-credit earnings feed the daily cap counter
+        double reserveAfter = store.adjustReserve(real, -credit); // §M25: the sell payment debits the reserve
         store.shadowExport(key, qty);
         recordTrend(key, qty, false);
         double balanceAfter = real ? economy.balance(player) : store.ledgerBalance(player);
@@ -878,6 +887,8 @@ public final class MarketService {
                 "real", real ? "1" : "0", "day", String.valueOf(day),
                 "shadow-after", EventData.num(store.shadowQty(key)),
                 "balance-after", EventData.num(balanceAfter),
+                "reserve-after", EventData.num(reserveAfter),
+                "reserve-leg", real ? "real" : "backup",
                 "sold-day", String.valueOf(day), "sold-today-after", EventData.num(store.soldToday(player, day))), nowMillis);
         return new TradeOutcome(true, null, qty, unit, credit, balanceAfter, real);
     }
@@ -1233,6 +1244,7 @@ public final class MarketService {
         } else if (!store.ledgerDebit(player, j.total())) {
             return TradeOutcome.refuse("Not enough backup credit.");
         }
+        double reserveAfter = store.adjustReserve(j.realMoney(), j.total()); // §M25
         store.shadowImport(XP_KEY, j.qty());
         recordTrend(XP_KEY, j.qty(), true);
         double balanceAfter = j.realMoney() ? economy.balance(player) : store.ledgerBalance(player);
@@ -1244,7 +1256,9 @@ public final class MarketService {
                 "qty", String.valueOf(j.qty()), "unit", EventData.num(j.unitPrice()), "total", EventData.num(j.total()),
                 "real", j.realMoney() ? "1" : "0", "day", String.valueOf(day),
                 "shadow-after", EventData.num(store.shadowQty(XP_KEY)),
-                "balance-after", EventData.num(balanceAfter)), nowMillis);
+                "balance-after", EventData.num(balanceAfter),
+                "reserve-after", EventData.num(reserveAfter),
+                "reserve-leg", j.realMoney() ? "real" : "backup"), nowMillis);
         return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney());
     }
 
@@ -1279,6 +1293,7 @@ public final class MarketService {
             store.ledgerCredit(player, credit);
         }
         if (!real) store.addSoldToday(player, day, credit); // §M22: only backup-credit earnings feed the daily cap counter
+        double reserveAfter = store.adjustReserve(real, -credit); // §M25
         store.shadowExport(XP_KEY, points);
         recordTrend(XP_KEY, points, false);
         double balanceAfter = real ? economy.balance(player) : store.ledgerBalance(player);
@@ -1291,6 +1306,8 @@ public final class MarketService {
                 "real", real ? "1" : "0", "day", String.valueOf(day),
                 "shadow-after", EventData.num(store.shadowQty(XP_KEY)),
                 "balance-after", EventData.num(balanceAfter),
+                "reserve-after", EventData.num(reserveAfter),
+                "reserve-leg", real ? "real" : "backup",
                 "sold-day", String.valueOf(day), "sold-today-after", EventData.num(store.soldToday(player, day))), nowMillis);
         return new TradeOutcome(true, null, points, unit, credit, balanceAfter, real);
     }
@@ -1421,6 +1438,7 @@ public final class MarketService {
             return TradeOutcome.refuse("Not enough backup credit (short "
                     + fmt(BackupMarketMath.shortfall(store.ledgerBalance(player), j.total())) + "). Sell into the backup to earn credit.");
         }
+        double reserveAfter = store.adjustReserve(j.realMoney(), j.total()); // §M25
         store.shadowImport(key, j.qty());
         recordTrend(key, j.qty(), true);
         double balanceAfter = j.realMoney() ? economy.balance(player) : store.ledgerBalance(player);
@@ -1432,7 +1450,9 @@ public final class MarketService {
                 "qty", String.valueOf(j.qty()), "unit", EventData.num(j.unitPrice()), "total", EventData.num(j.total()),
                 "real", j.realMoney() ? "1" : "0", "day", String.valueOf(day),
                 "shadow-after", EventData.num(store.shadowQty(key)),
-                "balance-after", EventData.num(balanceAfter)), nowMillis);
+                "balance-after", EventData.num(balanceAfter),
+                "reserve-after", EventData.num(reserveAfter),
+                "reserve-leg", j.realMoney() ? "real" : "backup"), nowMillis);
         return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney());
     }
 
@@ -1473,6 +1493,7 @@ public final class MarketService {
             store.ledgerCredit(player, credit);
         }
         if (!real) store.addSoldToday(player, day, credit); // §M22: only backup-credit earnings feed the daily cap counter
+        double reserveAfter = store.adjustReserve(real, -credit); // §M25
         store.shadowExport(key, levels);
         recordTrend(key, levels, false);
         double balanceAfter = real ? economy.balance(player) : store.ledgerBalance(player);
@@ -1485,6 +1506,8 @@ public final class MarketService {
                 "real", real ? "1" : "0", "day", String.valueOf(day),
                 "shadow-after", EventData.num(store.shadowQty(key)),
                 "balance-after", EventData.num(balanceAfter),
+                "reserve-after", EventData.num(reserveAfter),
+                "reserve-leg", real ? "real" : "backup",
                 "sold-day", String.valueOf(day), "sold-today-after", EventData.num(store.soldToday(player, day))), nowMillis);
         return new TradeOutcome(true, null, levels, unit, credit, balanceAfter, real);
     }
