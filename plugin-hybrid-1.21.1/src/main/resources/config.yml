@@ -142,12 +142,12 @@ federation:
 # are untaxed because the fee is real coin and IOU credit must
 # not mint it. Needs ArgutusFactions — without it the fee
 # simply never applies and the market runs standalone.
-market-tax:
-  # The flat percent every government collects in v1.
-  purchase-percent: 2.0
-  # Per-government overrides (percent), e.g. fascist: 5.0.
-  # Anarchist collects 0 by doctrine unless listed here.
-  rates: {}
+# market-tax: DEPRECATED (§M26, 0.4.6). The purchase tax rate is
+# the uniform rate by faction type, single-sourced from
+# ArgutusCompanies config climate.<government>.tax-rate
+# (fascist 10%, most governments 5%, oligarchy 1%,
+# anarchist/warband/wilderness 0). Legacy purchase-percent /
+# rates keys here are ignored (one warning logged).
 
 # The shared store (§M8): ONE directory both server instances
 # read/write for the cross-server book. Relative paths resolve

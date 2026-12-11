@@ -1382,3 +1382,42 @@ it; negative = net issued"); per-trade messages are unchanged
 ReserveFundTest (buy credits / sell debits / round trip
 conserves player+reserve; sell-first goes negative unblocked;
 tax leg excluded; backup leg separate; book persistence).
+
+## §M26 Uniform purchase-tax rate + outage tax owed (0.4.6)
+
+Tyler (2026-12-11): "caesar sets his rate based on how his
+faction type works" + "make sure the npcs pay it as well" +
+"fix them" (outage escape). The §M24 flat 2% is retired.
+**Rate:** the uniform rate by faction type — fascist 10%;
+monarchy/junta/theocracy/feudal/technocracy/republic/
+collective 5%; oligarchy 1%; anarchist/warband/wilderness/
+unknown 0. **Single source:** ArgutusCompanies config
+`climate.<government>.tax-rate`, read live by the host at
+judge time; the MarketTaxMath table only mirrors the shipped
+defaults for standalone operation. Legacy
+`market-tax.purchase-percent` / `market-tax.rates` are
+deprecated, ignored, warned once. Warband drops 2% -> 0.
+
+**Outage tax owed:** a backup-credit buy now judges the fee
+at the uniform rate, shows it in every confirm (text doors,
+GUI arm lore: "+ X market tax owed to F, collected when real
+money returns"), and records it as a debt in the buyer's
+shard (`tax-owed`, merged per collector faction) instead of
+charging IOU credit into a treasury (which would mint) or
+waiving it (which burned the faction's due). Collection:
+settlement sweep post-deposit (and on sweep cadence while
+debts remain), and at the next real transaction (real buy
+collects first; real sell collects after deposit). Partial
+collection lands what the real balance covers; the remainder
+stays owed. Collector failure refunds the withdrawal, debt
+stands. Receipts gain additive `tax-owed` fields; collection
+emits a TAX_OWED_COLLECTED receipt. Money is never minted
+or burned by this path.
+
+**NPC-pay audit:** NPC citizens/companies have no Market buy
+door — every executeBuy caller is a player door (text, parity,
+GUI) judged at the buyer's location; NPC market activity runs
+through NPCs/Companies exchange surfaces, taxed at the uniform
+rate in that slice (NPCs 1.5.63). No NPC escape exists in this
+tree; if an NPC buy door is ever added it must pass a
+PurchaseTax context like every player door.

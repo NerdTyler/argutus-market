@@ -22,8 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * §M24 (0.4.4): the faction purchase tax at the service seam —
  * judged on top of the price, fenced with it, collected into
  * the faction treasury, refunded (never destroyed, never
- * blocking the purchase) when collection fails, absent in
- * wilderness and on the backup-credit leg.
+ * blocking the purchase) when collection fails, absent in wilderness; on the backup-credit leg judged as
+ * tax OWED (§M26) and collected from the real balance post-outage.
  */
 class PurchaseTaxTest {
     private static final double EPS = 1e-9;
@@ -151,9 +151,10 @@ class PurchaseTaxTest {
     }
 
     @Test
-    void backupCreditBuysAreUntaxed() {
+    void backupCreditBuyRecordsTaxOwedAndCollectsPostOutage() {
         FakeEconomyPort port = new FakeEconomyPort();
-        MarketService s = mirroring(port, new Events());
+        Events events = new Events();
+        MarketService s = mirroring(port, events);
         List<Double> collected = new ArrayList<>();
         s.setTaxCollector((tax, fee) -> { collected.add(fee); return true; });
         UUID a = UUID.randomUUID();
@@ -165,11 +166,54 @@ class PurchaseTaxTest {
         assertTrue(sell.ok());
         var j = s.judgeBuy(a, "OAK_LOG", 10, TAX);
         assertTrue(j.ok());
-        assertEquals(0, j.tax(), EPS);                       // IOU credit must not mint real coin
+        assertEquals(0, j.tax(), EPS);                       // not charged from IOU credit
+        assertEquals(2.0, j.taxOwed(), EPS);                 // §M26: judged + shown as owed
+        assertEquals(100.0, j.grandTotal(), EPS);
         var out = s.executeBuy(a, "A", "OAK_LOG", 10, 101, T0 + 3, TAX);
         assertTrue(out.ok());
         assertEquals(0, out.tax(), EPS);
-        assertEquals(300.0, s.store().ledgerBalance(a), EPS);
-        assertTrue(collected.isEmpty());
+        assertEquals(2.0, out.taxOwed(), EPS);
+        assertEquals(300.0, s.store().ledgerBalance(a), EPS); // bare price only from ledger
+        assertTrue(collected.isEmpty());                      // nothing minted into treasury
+        assertEquals(1, s.store().taxOwed(a).size());
+        assertEquals(2.0, s.store().taxOwed(a).get(0).amount(), EPS);
+        var receipt = events.appended.get(events.appended.size() - 1);
+        assertEquals("2.0", receipt.get("tax-owed"));
+        // Real money returns: settlement deposits 300, owed 2 collects to faction.
+        port.live = true;
+        s.evaluate(T0 + 4);
+        assertEquals(MarketService.State.MIRRORING, s.state());
+        s.settleSweep(102, T0 + 5, id -> "A");
+        assertEquals(List.of(2.0), collected);
+        assertEquals(298.0, port.balance(a), EPS);
+        assertTrue(s.store().taxOwed(a).isEmpty());
+    }
+
+    @Test
+    void owedTaxPartialCollectionAndCollectorFailureRefund() {
+        FakeEconomyPort port = new FakeEconomyPort();
+        MarketService s = mirroring(port, new Events());
+        UUID a = UUID.randomUUID();
+        s.store().addTaxOwed(a, new SharedMarketStore.TaxOwed(
+                FACTION.toString(), "Argutus", "republic", 10.0, 5.0, 100));
+        port.balances.put(a, 4.0); // covers only part
+        List<Double> collected = new ArrayList<>();
+        s.setTaxCollector((tax, fee) -> { collected.add(fee); return true; });
+        assertEquals(4.0, s.collectOwedTax(a, "A", 101, T0 + 1), EPS);
+        assertEquals(0.0, port.balance(a), EPS);
+        assertEquals(6.0, s.store().taxOwed(a).get(0).amount(), EPS); // remainder stands
+        // Collector refuses: withdrawal refunds, debt unchanged.
+        port.balances.put(a, 100.0);
+        s.setTaxCollector((tax, fee) -> false);
+        assertEquals(0.0, s.collectOwedTax(a, "A", 101, T0 + 2), EPS);
+        assertEquals(100.0, port.balance(a), EPS);
+        assertEquals(6.0, s.store().taxOwed(a).get(0).amount(), EPS);
+        // Next real transaction (a buy) collects first.
+        s.setTaxCollector((tax, fee) -> { collected.add(fee); return true; });
+        var out = s.executeBuy(a, "A", "OAK_LOG", 1, 101, T0 + 3, null);
+        assertTrue(out.ok());
+        assertEquals(List.of(4.0, 6.0), collected);
+        assertTrue(s.store().taxOwed(a).isEmpty());
+        assertEquals(84.0, port.balance(a), EPS); // 100 - 6 owed - 10 price
     }
 }

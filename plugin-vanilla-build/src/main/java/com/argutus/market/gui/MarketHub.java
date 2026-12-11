@@ -393,7 +393,7 @@ public final class MarketHub implements Listener {
             return;
         }
         s.arm(new HubGrid.Arm(action, key, j.qty(), j.total(), j.realMoney(), null,
-                System.currentTimeMillis() + HubGrid.ARM_TTL_MILLIS, j.tax(), j.taxFactionName()));
+                System.currentTimeMillis() + HubGrid.ARM_TTL_MILLIS, j.tax(), j.taxFactionName(), j.taxOwed()));
         reopenCurrent(p);
     }
 
@@ -424,6 +424,8 @@ public final class MarketHub implements Listener {
                 left.values().forEach(st -> p.getWorld().dropItemNaturally(p.getLocation(), st));
                 p.sendMessage("§aBought " + out.qty() + "× " + plan.key() + " for " + HubGrid.fmt(out.total())
                         + (out.tax() > 0 ? " + " + HubGrid.fmt(out.tax()) + " market tax to " + out.taxFactionName() : "")
+                        + (out.taxOwed() > 0 ? " (+ " + HubGrid.fmt(out.taxOwed()) + " market tax owed to "
+                                + out.taxFactionName() + ", collected when real money returns)" : "")
                         + (out.taxRefunded() ? " (market tax could not be collected — refunded)" : "")
                         + (out.realMoney() ? "" : " in backup credit") + ". Balance §f" + HubGrid.fmt(out.balanceAfter()) + "§a.");
             }

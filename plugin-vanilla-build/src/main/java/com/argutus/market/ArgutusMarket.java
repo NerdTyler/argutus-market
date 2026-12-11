@@ -664,18 +664,29 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
      * Factions, or at a zero rate — the buy then runs exactly
      * as it did before 0.4.4.
      */
+    private boolean legacyTaxKeysWarned;
+
     public MarketService.PurchaseTax purchaseTaxAt(Player p) {
         if (p == null || factionsHook == null) return null;
         FactionsHook.FactionInfo owner = factionsHook.claimOwnerAt(p.getLocation());
         if (owner == null) return null;
-        Map<String, Double> overrides = new LinkedHashMap<>();
-        var rates = getConfig().getConfigurationSection("market-tax.rates");
-        if (rates != null) {
-            for (String gov : rates.getKeys(false)) overrides.put(gov, rates.getDouble(gov));
+        if (!legacyTaxKeysWarned && (getConfig().isSet("market-tax.purchase-percent")
+                || getConfig().isSet("market-tax.rates"))) {
+            legacyTaxKeysWarned = true;
+            getLogger().warning("ArgutusMarket: market-tax.purchase-percent / market-tax.rates are "
+                    + "DEPRECATED and ignored (§M26) - the purchase tax reads the uniform rate from "
+                    + "ArgutusCompanies climate.<government>.tax-rate.");
         }
-        double percent = MarketTaxMath.percentFor(owner.governmentId(),
-                getConfig().getDouble("market-tax.purchase-percent", MarketTaxMath.DEFAULT_PERCENT),
-                overrides);
+        // §M26 single source: Companies climate.<gov>.tax-rate,
+        // read live from that plugin's config; absent Companies
+        // (or unset key) falls back to the mirrored table.
+        Double climateRate = null;
+        org.bukkit.plugin.Plugin companies = org.bukkit.Bukkit.getPluginManager().getPlugin("ArgutusCompanies");
+        if (companies != null && owner.governmentId() != null) {
+            String path = "climate." + owner.governmentId().trim().toLowerCase(java.util.Locale.ROOT) + ".tax-rate";
+            if (companies.getConfig().isSet(path)) climateRate = companies.getConfig().getDouble(path);
+        }
+        double percent = MarketTaxMath.uniformPercent(owner.governmentId(), climateRate);
         if (percent <= 0) return null;
         return new MarketService.PurchaseTax(owner.id(), owner.name(), owner.governmentId(), percent);
     }

@@ -354,6 +354,8 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
         if (!confirmArmed(p, "buy", key, j.qty())) {
             p.sendMessage("§eBuy " + j.qty() + "× " + key + " for " + fmt(j.total())
                     + (j.tax() > 0 ? " + " + fmt(j.tax()) + " market tax to " + j.taxFactionName() : "")
+                    + (j.taxOwed() > 0 ? " (+ " + fmt(j.taxOwed()) + " market tax owed to " + j.taxFactionName()
+                            + ", collected when real money returns)" : "")
                     + (j.realMoney() ? "" : " backup credit")
                     + "? Run /" + label + " buy " + args[1] + " " + args[2] + " again to confirm.");
             return;
@@ -368,6 +370,8 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
         }
         p.sendMessage("§aBought " + out.qty() + "× " + key + " for " + fmt(out.total())
                 + (out.tax() > 0 ? " + " + fmt(out.tax()) + " market tax to " + out.taxFactionName() : "")
+                + (out.taxOwed() > 0 ? " (+ " + fmt(out.taxOwed()) + " market tax owed to " + out.taxFactionName()
+                        + ", collected when real money returns)" : "")
                 + (out.taxRefunded() ? " (market tax could not be collected — refunded)" : "")
                 + (out.realMoney() ? ". Balance: " : " backup credit. Balance: ")
                 + fmt(out.balanceAfter()) + ".");

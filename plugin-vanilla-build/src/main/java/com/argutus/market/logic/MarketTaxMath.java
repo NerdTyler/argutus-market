@@ -4,48 +4,58 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * The faction purchase tax (§M24, 0.4.4) — pure math. Tyler's
- * ruling (2026-12-11): "if you are in a faction you pay a small
- * fee for the market purchases" — standing in a faction's claimed
- * territory, an item purchase carries a small fee on top of the
- * price, paid into that faction's treasury. The rate is ONE flat
- * config percent for every government in v1, with a per-government
- * override map so varying it later is a config change, not a code
- * change. The one baked-in exception is doctrine, not a rate:
- * an Anarchist state has no state, so it collects nothing unless
- * the operator explicitly configures a rate for it.
+ * The faction purchase tax (§M24, 0.4.4; uniform rate §M26,
+ * 0.4.6) — pure math. Tyler's rulings (2026-12-11): buying in a
+ * faction's claimed territory carries a fee on top of the price
+ * into that faction's treasury, and "caesar sets his rate based
+ * on how his faction type works" — ONE rate per government type,
+ * the same rate every other tax surface collects.
+ *
+ * SINGLE SOURCE: ArgutusCompanies config
+ * {@code climate.<government>.tax-rate} (a fraction: 0.05 = 5%).
+ * The host reads that live value and passes it in; the table
+ * below is only the standalone fallback mirroring the shipped
+ * Companies defaults, so a market without Companies still taxes
+ * uniformly instead of falling back to the retired flat 2%.
+ * Legacy {@code market-tax.purchase-percent} /
+ * {@code market-tax.rates} keys are deprecated and ignored.
  */
 public final class MarketTaxMath {
 
     private MarketTaxMath() {}
 
-    /** The shipped default: a small fee (config market-tax.purchase-percent). */
-    public static final double DEFAULT_PERCENT = 2.0;
+    /** Standalone fallback percents, mirroring Companies climate defaults. Unknown/wilderness = 0. */
+    private static final Map<String, Double> UNIFORM_PERCENT = Map.ofEntries(
+            Map.entry("fascist", 10.0),
+            Map.entry("monarchy", 5.0),
+            Map.entry("junta", 5.0),
+            Map.entry("theocracy", 5.0),
+            Map.entry("feudal", 5.0),
+            Map.entry("technocracy", 5.0),
+            Map.entry("republic", 5.0),
+            Map.entry("collective", 5.0),
+            Map.entry("oligarchy", 1.0),
+            Map.entry("anarchist", 0.0),
+            Map.entry("warband", 0.0));
 
     /**
-     * The percent that applies under {@code governmentId}:
-     * an explicit per-government override wins (even for
-     * anarchist — an operator who configures it means it);
-     * anarchist otherwise collects 0; every other government,
-     * known or unknown, inherits the flat default. Negative
-     * configuration reads as 0 — a tax never pays the buyer.
-     * A null government (wilderness / no faction) is 0: there
-     * is nobody to collect.
+     * The uniform percent for {@code governmentId}.
+     * {@code climateRateFraction} is the live Companies
+     * {@code climate.<gov>.tax-rate} when the host could read it
+     * (null = Companies absent/unset -> fallback table). A null
+     * or blank government (wilderness) collects nothing: there
+     * is nobody to collect. Negative values read as 0 — a tax
+     * never pays the buyer.
      */
-    public static double percentFor(String governmentId, double defaultPercent,
-                                    Map<String, Double> overrides) {
+    public static double uniformPercent(String governmentId, Double climateRateFraction) {
         if (governmentId == null || governmentId.isBlank()) return 0;
-        String gov = governmentId.trim().toLowerCase(Locale.ROOT);
-        if (overrides != null) {
-            for (Map.Entry<String, Double> e : overrides.entrySet()) {
-                if (e.getKey() != null && e.getKey().trim().equalsIgnoreCase(gov)
-                        && e.getValue() != null) {
-                    return Math.max(0, e.getValue());
-                }
-            }
-        }
-        if (gov.equals("anarchist")) return 0;
-        return Math.max(0, defaultPercent);
+        if (climateRateFraction != null) return Math.max(0, climateRateFraction * 100.0);
+        return UNIFORM_PERCENT.getOrDefault(governmentId.trim().toLowerCase(Locale.ROOT), 0.0);
+    }
+
+    /** Fallback-table percent (no live Companies climate read). */
+    public static double uniformPercent(String governmentId) {
+        return uniformPercent(governmentId, null);
     }
 
     /**

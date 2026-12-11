@@ -69,9 +69,13 @@ public final class HubGrid {
      * Execution re-judges at the buyer's location then.
      */
     public record Arm(String action, String key, int qty, double total, boolean realMoney, String detail, long expiresAtMillis,
-                      double tax, String taxFactionName) {
+                      double tax, String taxFactionName, double taxOwed) {
+        public Arm(String action, String key, int qty, double total, boolean realMoney, String detail, long expiresAtMillis,
+                   double tax, String taxFactionName) {
+            this(action, key, qty, total, realMoney, detail, expiresAtMillis, tax, taxFactionName, 0);
+        }
         public Arm(String action, String key, int qty, double total, boolean realMoney, String detail, long expiresAtMillis) {
-            this(action, key, qty, total, realMoney, detail, expiresAtMillis, 0, null);
+            this(action, key, qty, total, realMoney, detail, expiresAtMillis, 0, null, 0);
         }
     }
 
@@ -393,6 +397,10 @@ public final class HubGrid {
         if (buy && arm.tax() > 0) {
             lore.add("§7+ §f" + fmt(arm.tax()) + " §7market tax to §f" + arm.taxFactionName()
                     + " §7= §f" + fmt(arm.total() + arm.tax()));
+        }
+        if (buy && arm.taxOwed() > 0) {
+            lore.add("§7+ §f" + fmt(arm.taxOwed()) + " §7market tax owed to §f" + arm.taxFactionName());
+            lore.add("§7(collected from your real balance when real money returns)");
         }
         lore.add("§7Second step — this executes the trade at the live book.");
         lore.add("§7Pick another quantity to change your mind.");

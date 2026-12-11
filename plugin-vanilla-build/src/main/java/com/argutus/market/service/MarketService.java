@@ -81,9 +81,13 @@ public final class MarketService {
      * and historical totals are untouched.
      */
     public record Judgement(boolean ok, String refusal, int qty, double unitPrice, double total, boolean realMoney,
-                            double tax, String taxFactionName) {
+                            double tax, String taxFactionName, double taxOwed) {
+        public Judgement(boolean ok, String refusal, int qty, double unitPrice, double total, boolean realMoney,
+                         double tax, String taxFactionName) {
+            this(ok, refusal, qty, unitPrice, total, realMoney, tax, taxFactionName, 0);
+        }
         public Judgement(boolean ok, String refusal, int qty, double unitPrice, double total, boolean realMoney) {
-            this(ok, refusal, qty, unitPrice, total, realMoney, 0, null);
+            this(ok, refusal, qty, unitPrice, total, realMoney, 0, null, 0);
         }
         static Judgement refuse(String why) { return new Judgement(false, why, 0, 0, 0, false); }
         /** What the buyer actually pays: price + purchase tax. */
@@ -98,9 +102,13 @@ public final class MarketService {
      * refunded — {@code taxRefunded} says which).
      */
     public record TradeOutcome(boolean ok, String refusal, int qty, double unitPrice, double total, double balanceAfter, boolean realMoney,
-                               double tax, String taxFactionName, boolean taxRefunded) {
+                               double tax, String taxFactionName, boolean taxRefunded, double taxOwed) {
+        public TradeOutcome(boolean ok, String refusal, int qty, double unitPrice, double total, double balanceAfter, boolean realMoney,
+                            double tax, String taxFactionName, boolean taxRefunded) {
+            this(ok, refusal, qty, unitPrice, total, balanceAfter, realMoney, tax, taxFactionName, taxRefunded, 0);
+        }
         public TradeOutcome(boolean ok, String refusal, int qty, double unitPrice, double total, double balanceAfter, boolean realMoney) {
-            this(ok, refusal, qty, unitPrice, total, balanceAfter, realMoney, 0, null, false);
+            this(ok, refusal, qty, unitPrice, total, balanceAfter, realMoney, 0, null, false, 0);
         }
         static TradeOutcome refuse(String why) { return new TradeOutcome(false, why, 0, 0, 0, 0, false); }
     }
@@ -586,15 +594,74 @@ public final class MarketService {
     }
 
     /**
-     * The fee a buy judgement carries. Real-money leg only: an
-     * OUTAGE buy pays in backup credit (an IOU ledger), and
-     * paying a faction treasury real coin out of IOU credit
-     * would mint money — so backup-credit purchases are untaxed
-     * until the market is back on real money (§M24 named limit).
+     * The fee a buy judgement carries at the uniform rate
+     * (§M26). On the real-money leg it is charged on top now.
+     * On the backup-credit leg it is NOT charged from IOU credit
+     * (paying a treasury real coin out of IOU would mint) — it
+     * is judged as tax OWED, shown in the confirm, recorded
+     * against the buyer at execution, and collected from their
+     * real balance when real money returns. Never minted,
+     * never burned, never quietly waived.
      */
-    private static double purchaseFee(PurchaseTax tax, double total, boolean realMoney) {
-        if (tax == null || !realMoney) return 0;
+    private static double purchaseFee(PurchaseTax tax, double total) {
+        if (tax == null) return 0;
         return MarketTaxMath.fee(total, tax.percent());
+    }
+
+    /**
+     * Collect a player's outstanding §M26 tax debts from their
+     * REAL balance, paying each collector faction. Partial
+     * collection is honest: what the balance covers lands, the
+     * remainder stays owed. A collector leg that fails refunds
+     * the withdrawal and the debt stands. Returns the total
+     * collected. Real-money states only — in OUTAGE there is no
+     * real balance to collect from.
+     */
+    public double collectOwedTax(UUID player, String playerName, long day, long nowMillis) {
+        if (!realMoneyLeg()) return 0;
+        var owed = store.taxOwed(player);
+        if (owed.isEmpty()) return 0;
+        double collectedTotal = 0;
+        var remaining = new java.util.ArrayList<SharedMarketStore.TaxOwed>();
+        for (var debt : owed) {
+            double pay = Math.min(debt.amount(), Math.max(0, Math.floor(economy.balance(player) * 100.0) / 100.0));
+            boolean landed = false;
+            if (pay > 0 && economy.withdraw(player, pay)) {
+                PurchaseTax ctx = null;
+                try {
+                    ctx = new PurchaseTax(UUID.fromString(debt.factionId()), debt.factionName(),
+                            debt.governmentId(), debt.percent());
+                } catch (IllegalArgumentException bad) { /* unparseable collector: refund below, debt stands */ }
+                landed = ctx != null && taxCollector != null && taxCollector.collect(ctx, pay);
+                if (!landed) {
+                    if (!economy.deposit(player, pay)) {
+                        logger.severe("ArgutusMarket: owed purchase tax of " + fmt(pay) + " to "
+                                + debt.factionName() + " could neither collect nor refund to " + playerName
+                                + " - operator action needed.");
+                    }
+                    pay = 0;
+                }
+            } else {
+                pay = 0;
+            }
+            if (pay > 0) {
+                collectedTotal += pay;
+                logger.info("ArgutusMarket: collected owed purchase tax " + fmt(pay) + " from " + playerName
+                        + " to " + debt.factionName() + " (outage debt, §M26).");
+                emit(MarketEvent.TRADE_BUY, data(
+                        "player", player.toString(), "name", playerName, "item", "TAX_OWED_COLLECTED",
+                        "qty", "0", "unit", "0", "total", "0", "real", "1", "day", String.valueOf(day),
+                        "tax", EventData.num(pay), "tax-faction", debt.factionId(),
+                        "tax-faction-name", debt.factionName(), "tax-percent", EventData.num(debt.percent()),
+                        "balance-after", EventData.num(economy.balance(player))), nowMillis);
+            }
+            double left = Math.round((debt.amount() - pay) * 100.0) / 100.0;
+            if (left > 0) remaining.add(new SharedMarketStore.TaxOwed(debt.factionId(), debt.factionName(),
+                    debt.governmentId(), left, debt.percent(), debt.day()));
+        }
+        store.setTaxOwed(player, remaining);
+        if (collectedTotal > 0) store.refreshKnownBalance(player, economy.balance(player), nowMillis);
+        return collectedTotal;
     }
 
     public Double buyUnit(String key) {
@@ -706,17 +773,21 @@ public final class MarketService {
         double total = buySettlementTotal(key, qty, quote); // §M23: the quantity's own price impact is priced in
         double unit = total / qty; // the settled average unit (the marginal quote is buyUnit's display)
         boolean real = realMoneyLeg();
-        double fee = purchaseFee(tax, total, real);
+        double judgedFee = purchaseFee(tax, total);
+        double fee = real ? judgedFee : 0;          // charged now (real leg)
+        double owed = real ? 0 : judgedFee;          // §M26: recorded, collected post-outage
         double grand = total + fee;
         double balance = real ? economy.balance(player) : store.ledgerBalance(player);
         if (real ? balance + 1e-9 < grand : !BackupMarketMath.canDebit(balance, grand)) {
             return Judgement.refuse("Not enough " + (real ? "money" : "backup credit") + ": " + qty + "× " + key + " costs "
                     + fmt(total) + (fee > 0 ? " + " + fmt(fee) + " market tax to " + tax.factionName() : "")
+                    + (owed > 0 ? " (+ " + fmt(owed) + " market tax owed to " + tax.factionName()
+                            + ", collected when real money returns)" : "")
                     + ", balance is " + fmt(balance) + " (short " + fmt(BackupMarketMath.shortfall(balance, grand)) + ")."
                     + (real ? "" : " Sell into the backup to earn credit."));
         }
         return new Judgement(true, null, qty, unit, total, real,
-                fee, fee > 0 ? tax.factionName() : null);
+                fee, (fee > 0 || owed > 0) ? tax.factionName() : null, owed);
     }
 
     /**
@@ -742,6 +813,7 @@ public final class MarketService {
      */
     public TradeOutcome executeBuy(UUID player, String playerName, String key, int wantQty, long day, long nowMillis,
                                    PurchaseTax tax) {
+        if (realMoneyLeg()) collectOwedTax(player, playerName, day, nowMillis); // §M26: next real transaction settles outage tax debts first
         Judgement j = judgeBuy(player, key, wantQty, tax);
         if (!j.ok()) return TradeOutcome.refuse(j.refusal());
         if (j.realMoney()) {
@@ -754,6 +826,14 @@ public final class MarketService {
         }
         double collected = 0;
         boolean refunded = false;
+        double owedRecorded = 0;
+        if (j.taxOwed() > 0 && tax != null) {
+            // §M26: backup-credit buy — the fee is a recorded debt
+            // against the buyer, not IOU coin into a treasury.
+            store.addTaxOwed(player, new SharedMarketStore.TaxOwed(tax.factionId().toString(),
+                    tax.factionName(), tax.governmentId(), j.taxOwed(), tax.percent(), day));
+            owedRecorded = j.taxOwed();
+        }
         if (j.tax() > 0) {
             boolean landed = taxCollector != null && taxCollector.collect(tax, j.tax());
             if (landed) {
@@ -803,9 +883,16 @@ public final class MarketService {
             receipt.put("tax-faction-name", j.taxFactionName());
             receipt.put("tax-percent", EventData.num(tax.percent()));
         }
+        if (owedRecorded > 0) {
+            // §M26 additive: tax judged, owed, not yet collected.
+            receipt.put("tax-owed", EventData.num(owedRecorded));
+            receipt.put("tax-faction", tax.factionId().toString());
+            receipt.put("tax-faction-name", j.taxFactionName());
+            receipt.put("tax-percent", EventData.num(tax.percent()));
+        }
         emit(MarketEvent.TRADE_BUY, receipt, nowMillis);
         return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney(),
-                collected, collected > 0 ? j.taxFactionName() : null, refunded);
+                collected, (collected > 0 || owedRecorded > 0) ? j.taxFactionName() : null, refunded, owedRecorded);
     }
 
     public Judgement judgeSell(UUID player, String key, int wantQty, int heldQty, long day) {
@@ -874,6 +961,7 @@ public final class MarketService {
             store.ledgerCredit(player, credit);
         }
         if (!real) store.addSoldToday(player, day, credit); // §M22: only backup-credit earnings feed the daily cap counter
+        if (real) collectOwedTax(player, playerName, day, nowMillis); // §M26: a real sell is a next real transaction
         double reserveAfter = store.adjustReserve(real, -credit); // §M25: the sell payment debits the reserve
         store.shadowExport(key, qty);
         recordTrend(key, qty, false);
@@ -1002,7 +1090,16 @@ public final class MarketService {
      * deposit stays unsettled and retries on the next sweep.
      */
     public int settleSweep(long day, long nowMillis, Function<UUID, String> names) {
-        if (state != State.MIRRORING || !store.outageActive()) return 0;
+        if (state != State.MIRRORING) return 0;
+        if (!store.outageActive()) {
+            // §M26: ledger settled but tax debts may remain (partial
+            // collection) — keep collecting on the sweep cadence.
+            for (UUID id : store.playersWithTaxOwed()) {
+                String name = names == null ? null : names.apply(id);
+                collectOwedTax(id, name == null ? id.toString() : name, day, nowMillis);
+            }
+            return 0;
+        }
         int settled = 0;
         for (UUID id : store.unsettledBalances().keySet()) {
             store.refreshShard(id);
@@ -1022,6 +1119,14 @@ public final class MarketService {
                     "period", String.valueOf(store.outagePeriod()),
                     "balance-after", EventData.num(store.knownBalance(id))), nowMillis);
             settled++;
+        }
+        // §M26: real money is back — outage purchase-tax debts
+        // collect from real balances now (settlement deposits
+        // above may be exactly what covers them), including
+        // debtors whose ledger was already settled/zero.
+        for (UUID id : store.playersWithTaxOwed()) {
+            String name = names == null ? null : names.apply(id);
+            collectOwedTax(id, name == null ? id.toString() : name, day, nowMillis);
         }
         if (settled > 0) {
             store.endOutageIfSettled();

@@ -300,6 +300,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         if (!confirmArmed(p, "buy", key + ":" + j.qty())) {
             p.sendMessage("§eBuy " + j.qty() + "× " + key + " for " + fmt(j.total())
                     + (j.tax() > 0 ? " + " + fmt(j.tax()) + " market tax to " + j.taxFactionName() : "")
+                    + (j.taxOwed() > 0 ? " (+ " + fmt(j.taxOwed()) + " market tax owed to " + j.taxFactionName()
+                            + ", collected when real money returns)" : "")
                     + (j.realMoney() ? "" : " backup credit") + "? Run " + echo + " again to confirm.");
             return;
         }
@@ -313,6 +315,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         }
         p.sendMessage("§aBought " + out.qty() + "× " + key + " for " + fmt(out.total())
                 + (out.tax() > 0 ? " + " + fmt(out.tax()) + " market tax to " + out.taxFactionName() : "")
+                + (out.taxOwed() > 0 ? " (+ " + fmt(out.taxOwed()) + " market tax owed to " + out.taxFactionName()
+                        + ", collected when real money returns)" : "")
                 + (out.taxRefunded() ? " (market tax could not be collected — refunded)" : "")
                 + ". Balance: " + fmt(out.balanceAfter()) + ".");
     }

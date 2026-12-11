@@ -77,6 +77,17 @@ public final class SharedMarketStore {
         }
     }
 
+    /**
+     * §M26 (0.4.6): purchase tax owed from a backup-credit buy —
+     * judged at the uniform rate during an outage, recorded
+     * against the buyer, collected from their REAL balance when
+     * real money returns (settlement / next real transaction)
+     * and paid to the collector faction. Never minted from IOU
+     * credit, never burned: it sits here until it lands.
+     */
+    public record TaxOwed(String factionId, String factionName, String governmentId,
+                          double amount, double percent, long day) {}
+
     /** The trade log is evidence, not an archive: the newest entries are kept. */
     public static final int TRADE_LOG_KEEP = 500;
 
@@ -96,6 +107,7 @@ public final class SharedMarketStore {
         double soldToday;
         double live;                    // §M7 promoted live balance
         boolean liveAccount;
+        final List<TaxOwed> taxOwed = new ArrayList<>(); // §M26 outage purchase-tax debts
         long updated;                   // epoch millis of the last write — latest wins
 
         Map<String, Object> toMap() {
@@ -110,6 +122,18 @@ public final class SharedMarketStore {
             m.put("sold-today", soldToday);
             m.put("live", live);
             m.put("live-account", liveAccount);
+            List<Object> owed = new ArrayList<>();
+            for (TaxOwed t : taxOwed) {
+                Map<String, Object> tm = new LinkedHashMap<>();
+                tm.put("faction", t.factionId());
+                tm.put("faction-name", t.factionName());
+                tm.put("government", t.governmentId());
+                tm.put("amount", t.amount());
+                tm.put("percent", t.percent());
+                tm.put("day", t.day());
+                owed.add(tm);
+            }
+            m.put("tax-owed", owed);
             m.put("updated", updated);
             return m;
         }
@@ -127,6 +151,18 @@ public final class SharedMarketStore {
             s.soldToday = dnum(m.get("sold-today"));
             s.live = dnum(m.get("live"));
             s.liveAccount = Boolean.TRUE.equals(m.get("live-account"));
+            if (m.get("tax-owed") instanceof List<?> l) {
+                for (Object o : l) {
+                    if (o instanceof Map<?, ?> tm && tm.get("faction") instanceof String fid) {
+                        double amt = dnum(tm.get("amount"));
+                        if (amt > 0) s.taxOwed.add(new TaxOwed(fid,
+                                tm.get("faction-name") instanceof String fn ? fn : fid,
+                                tm.get("government") instanceof String g ? g : null,
+                                amt, dnum(tm.get("percent")),
+                                tm.get("day") instanceof Number dn ? dn.longValue() : -1));
+                    }
+                }
+            }
             s.updated = m.get("updated") instanceof Number n ? n.longValue() : 0;
             return s;
         }
@@ -540,6 +576,45 @@ public final class SharedMarketStore {
         s.ledger = BackupMarketMath.afterDebit(s.ledger, cost);
         saveShard(player, s);
         return true;
+    }
+
+    // ------------------------------------------------------------ player shards: §M26 tax owed
+
+    /** Record (merging same-collector debts) purchase tax owed from a backup-credit buy. */
+    public void addTaxOwed(UUID player, TaxOwed owed) {
+        if (owed == null || owed.amount() <= 0) return;
+        PlayerShard s = shard(player);
+        for (int i = 0; i < s.taxOwed.size(); i++) {
+            TaxOwed t = s.taxOwed.get(i);
+            if (t.factionId().equals(owed.factionId())) {
+                s.taxOwed.set(i, new TaxOwed(t.factionId(), owed.factionName(), owed.governmentId(),
+                        Math.round((t.amount() + owed.amount()) * 100.0) / 100.0, owed.percent(), owed.day()));
+                saveShard(player, s);
+                return;
+            }
+        }
+        s.taxOwed.add(owed);
+        saveShard(player, s);
+    }
+
+    /** Outstanding §M26 tax debts for a player (copy). */
+    public List<TaxOwed> taxOwed(UUID player) {
+        return List.copyOf(shard(player).taxOwed);
+    }
+
+    /** Replace a player's tax debts with the remainder after a collection pass (empty = cleared). */
+    public void setTaxOwed(UUID player, List<TaxOwed> remaining) {
+        PlayerShard s = shard(player);
+        s.taxOwed.clear();
+        if (remaining != null) remaining.stream().filter(t -> t.amount() > 0).forEach(s.taxOwed::add);
+        saveShard(player, s);
+    }
+
+    /** Every player with outstanding tax owed (the settlement sweep's second work list). */
+    public List<UUID> playersWithTaxOwed() {
+        List<UUID> out = new ArrayList<>();
+        for (UUID id : allPlayerIds()) if (!shard(id).taxOwed.isEmpty()) out.add(id);
+        return out;
     }
 
     /** Sell-credit already used by a player on a day (a new day reads as 0). */
