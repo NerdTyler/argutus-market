@@ -7,6 +7,7 @@ import com.argutus.market.event.MarketEvent;
 import com.argutus.market.event.NoOpEventLog;
 import com.argutus.market.logic.BackupMarketMath;
 import com.argutus.market.logic.ItemKeys;
+import com.argutus.market.logic.MarketTaxMath;
 import com.argutus.market.logic.PriceMath;
 import com.argutus.market.store.SharedMarketStore;
 
@@ -71,14 +72,52 @@ public final class MarketService {
         void onHandback();
     }
 
-    /** A judged trade: the numbers a confirm prompt shows and an execution re-derives. */
-    public record Judgement(boolean ok, String refusal, int qty, double unitPrice, double total, boolean realMoney) {
+    /**
+     * A judged trade: the numbers a confirm prompt shows and an
+     * execution re-derives. {@code tax} is the §M24 faction
+     * purchase fee judged ON TOP of {@code total} (0 on every
+     * non-buy judgement and whenever no faction collects);
+     * {@code total} itself never includes it, so settlement math
+     * and historical totals are untouched.
+     */
+    public record Judgement(boolean ok, String refusal, int qty, double unitPrice, double total, boolean realMoney,
+                            double tax, String taxFactionName) {
+        public Judgement(boolean ok, String refusal, int qty, double unitPrice, double total, boolean realMoney) {
+            this(ok, refusal, qty, unitPrice, total, realMoney, 0, null);
+        }
         static Judgement refuse(String why) { return new Judgement(false, why, 0, 0, 0, false); }
+        /** What the buyer actually pays: price + purchase tax. */
+        public double grandTotal() { return total + tax; }
     }
 
-    /** An executed trade's outcome; the command layer renders it and moves the physical items. */
-    public record TradeOutcome(boolean ok, String refusal, int qty, double unitPrice, double total, double balanceAfter, boolean realMoney) {
+    /**
+     * An executed trade's outcome; the command layer renders it
+     * and moves the physical items. {@code tax} is the §M24 fee
+     * actually COLLECTED into the faction treasury (0 when none
+     * applied, and 0 when collection failed and the fee was
+     * refunded — {@code taxRefunded} says which).
+     */
+    public record TradeOutcome(boolean ok, String refusal, int qty, double unitPrice, double total, double balanceAfter, boolean realMoney,
+                               double tax, String taxFactionName, boolean taxRefunded) {
+        public TradeOutcome(boolean ok, String refusal, int qty, double unitPrice, double total, double balanceAfter, boolean realMoney) {
+            this(ok, refusal, qty, unitPrice, total, balanceAfter, realMoney, 0, null, false);
+        }
         static TradeOutcome refuse(String why) { return new TradeOutcome(false, why, 0, 0, 0, 0, false); }
+    }
+
+    /**
+     * The §M24 purchase-tax context for one buy, resolved by the
+     * HOST from the buyer's location (this layer is Bukkit-free):
+     * the claim-owning faction where the buyer stands and the
+     * percent its government collects. Null context = wilderness,
+     * no Factions, or a zero rate — no fee, exactly the pre-0.4.4
+     * trade.
+     */
+    public record PurchaseTax(UUID factionId, String factionName, String governmentId, double percent) {}
+
+    /** The host's hand for paying a collected fee into the faction treasury; true only when it landed. */
+    public interface TaxCollector {
+        boolean collect(PurchaseTax tax, double fee);
     }
 
     public record HandbackResult(boolean ok, String message, int playersTransferred) {}
@@ -537,6 +576,27 @@ public final class MarketService {
         if (trendSource != null) trendSource.recordTrade(key, qty, buy);
     }
 
+    // ------------------------------------------------------------ §M24 faction purchase tax (0.4.4)
+
+    private TaxCollector taxCollector;
+
+    /** Host wiring for the §M24 fee's treasury leg; unset = a judged fee can never collect, so it refunds (never destroys). */
+    public void setTaxCollector(TaxCollector collector) {
+        this.taxCollector = collector;
+    }
+
+    /**
+     * The fee a buy judgement carries. Real-money leg only: an
+     * OUTAGE buy pays in backup credit (an IOU ledger), and
+     * paying a faction treasury real coin out of IOU credit
+     * would mint money — so backup-credit purchases are untaxed
+     * until the market is back on real money (§M24 named limit).
+     */
+    private static double purchaseFee(PurchaseTax tax, double total, boolean realMoney) {
+        if (tax == null || !realMoney) return 0;
+        return MarketTaxMath.fee(total, tax.percent());
+    }
+
     public Double buyUnit(String key) {
         Double q = bookQuote(key);
         return q == null ? null : BackupMarketMath.playerBuyUnit(q, economy.buyScale());
@@ -624,6 +684,16 @@ public final class MarketService {
     // ------------------------------------------------------------ trades (money cores; the command layer moves items)
 
     public Judgement judgeBuy(UUID player, String key, int wantQty) {
+        return judgeBuy(player, key, wantQty, null);
+    }
+
+    /**
+     * Judge an item buy with its §M24 purchase-tax context: the
+     * fee rides on top of the settlement total, the balance
+     * fence judges price + fee together, and the confirm prompt
+     * shows both. A null context is the pre-0.4.4 trade exactly.
+     */
+    public Judgement judgeBuy(UUID player, String key, int wantQty, PurchaseTax tax) {
         String gate = tradingRefusal();
         if (gate != null) return Judgement.refuse(gate);
         Double quote = bookQuote(key);
@@ -633,13 +703,17 @@ public final class MarketService {
         double total = buySettlementTotal(key, qty, quote); // §M23: the quantity's own price impact is priced in
         double unit = total / qty; // the settled average unit (the marginal quote is buyUnit's display)
         boolean real = realMoneyLeg();
+        double fee = purchaseFee(tax, total, real);
+        double grand = total + fee;
         double balance = real ? economy.balance(player) : store.ledgerBalance(player);
-        if (real ? balance + 1e-9 < total : !BackupMarketMath.canDebit(balance, total)) {
+        if (real ? balance + 1e-9 < grand : !BackupMarketMath.canDebit(balance, grand)) {
             return Judgement.refuse("Not enough " + (real ? "money" : "backup credit") + ": " + qty + "× " + key + " costs "
-                    + fmt(total) + ", balance is " + fmt(balance) + " (short " + fmt(BackupMarketMath.shortfall(balance, total)) + ")."
+                    + fmt(total) + (fee > 0 ? " + " + fmt(fee) + " market tax to " + tax.factionName() : "")
+                    + ", balance is " + fmt(balance) + " (short " + fmt(BackupMarketMath.shortfall(balance, grand)) + ")."
                     + (real ? "" : " Sell into the backup to earn credit."));
         }
-        return new Judgement(true, null, qty, unit, total, real);
+        return new Judgement(true, null, qty, unit, total, real,
+                fee, fee > 0 ? tax.factionName() : null);
     }
 
     /**
@@ -648,29 +722,82 @@ public final class MarketService {
      * drops at the player's feet, as in the NPCs original).
      */
     public TradeOutcome executeBuy(UUID player, String playerName, String key, int wantQty, long day, long nowMillis) {
-        Judgement j = judgeBuy(player, key, wantQty);
+        return executeBuy(player, playerName, key, wantQty, day, nowMillis, null);
+    }
+
+    /**
+     * Execute a buy with its §M24 purchase tax. Money order is
+     * the conservation law: ONE withdrawal of price + fee (the
+     * buyer is charged exactly once, for exactly the judged
+     * grand total), then the fee leg into the faction treasury.
+     * If that leg fails — no collector wired, Factions gone
+     * mid-trade, treasury refused — the fee refunds to the
+     * buyer and the purchase stands at the bare price: the
+     * trade is never blocked after the money moved, and no
+     * coin is ever destroyed. Item delivery stays the caller's
+     * next step, as before.
+     */
+    public TradeOutcome executeBuy(UUID player, String playerName, String key, int wantQty, long day, long nowMillis,
+                                   PurchaseTax tax) {
+        Judgement j = judgeBuy(player, key, wantQty, tax);
         if (!j.ok()) return TradeOutcome.refuse(j.refusal());
         if (j.realMoney()) {
-            if (!economy.withdraw(player, j.total())) {
+            if (!economy.withdraw(player, j.grandTotal())) {
                 return TradeOutcome.refuse("The withdrawal failed — no money moved, no trade made.");
             }
-        } else if (!store.ledgerDebit(player, j.total())) {
+        } else if (!store.ledgerDebit(player, j.grandTotal())) {
             return TradeOutcome.refuse("Not enough backup credit (short "
-                    + fmt(BackupMarketMath.shortfall(store.ledgerBalance(player), j.total())) + "). Sell into the backup to earn credit.");
+                    + fmt(BackupMarketMath.shortfall(store.ledgerBalance(player), j.grandTotal())) + "). Sell into the backup to earn credit.");
+        }
+        double collected = 0;
+        boolean refunded = false;
+        if (j.tax() > 0) {
+            boolean landed = taxCollector != null && taxCollector.collect(tax, j.tax());
+            if (landed) {
+                collected = j.tax();
+            } else {
+                // The fee leg failed: hand it straight back. The
+                // refund itself failing would strand the fee —
+                // log it loud; there is no third place for it to go.
+                boolean back = economy.deposit(player, j.tax());
+                refunded = back;
+                if (back) {
+                    logger.warning("ArgutusMarket: purchase tax of " + fmt(j.tax()) + " to "
+                            + j.taxFactionName() + " could not be collected - refunded to " + playerName
+                            + "; the purchase stands at the bare price.");
+                } else {
+                    logger.severe("ArgutusMarket: purchase tax of " + fmt(j.tax()) + " to "
+                            + j.taxFactionName() + " could neither collect nor refund to " + playerName
+                            + " - the fee is stranded in the withdrawal; operator action needed.");
+                }
+            }
         }
         store.shadowImport(key, j.qty());
         recordTrend(key, j.qty(), true);
         double balanceAfter = j.realMoney() ? economy.balance(player) : store.ledgerBalance(player);
         if (j.realMoney()) store.refreshKnownBalance(player, balanceAfter, nowMillis);
-        store.logTrade(new SharedMarketStore.TradeLogEntry(day, playerName, player.toString(), key, j.qty(), j.unitPrice(), -j.total(), balanceAfter));
+        store.logTrade(new SharedMarketStore.TradeLogEntry(day, playerName, player.toString(), key, j.qty(), j.unitPrice(),
+                -(j.total() + collected), balanceAfter, collected,
+                collected > 0 ? tax.factionId().toString() : null,
+                collected > 0 ? j.taxFactionName() : null));
         store.save();
-        emit(MarketEvent.TRADE_BUY, data(
+        Map<String, String> receipt = data(
                 "player", player.toString(), "name", playerName, "item", key,
                 "qty", String.valueOf(j.qty()), "unit", EventData.num(j.unitPrice()), "total", EventData.num(j.total()),
                 "real", j.realMoney() ? "1" : "0", "day", String.valueOf(day),
                 "shadow-after", EventData.num(store.shadowQty(key)),
-                "balance-after", EventData.num(balanceAfter)), nowMillis);
-        return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney());
+                "balance-after", EventData.num(balanceAfter));
+        if (collected > 0) {
+            // §M24 additive receipt fields: old readers ignore
+            // them; balance-after already reflects price + fee.
+            receipt.put("tax", EventData.num(collected));
+            receipt.put("tax-faction", tax.factionId().toString());
+            receipt.put("tax-faction-name", j.taxFactionName());
+            receipt.put("tax-percent", EventData.num(tax.percent()));
+        }
+        emit(MarketEvent.TRADE_BUY, receipt, nowMillis);
+        return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney(),
+                collected, collected > 0 ? j.taxFactionName() : null, refunded);
     }
 
     public Judgement judgeSell(UUID player, String key, int wantQty, int heldQty, long day) {

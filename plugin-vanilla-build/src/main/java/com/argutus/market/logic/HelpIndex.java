@@ -22,10 +22,10 @@ public final class HelpIndex {
     /** The market's command set, Divinity-shaped (the parity doors first, then Argutus's own surfaces). */
     public static List<Entry> entries() {
         List<Entry> out = new ArrayList<>();
-        out.add(new Entry("buy", "/buy <material> [amount|max]", "Buys a material from the market. No amount buys 1; max fills your free space for it.", List.of()));
+        out.add(new Entry("buy", "/buy <material> [amount|max]", "Buys a material from the market. No amount buys 1; max fills your free space for it. Buying in a faction's territory adds a small market tax to that faction (§M24).", List.of()));
         out.add(new Entry("sell", "/sell <material> [amount|max|all]", "Sells a material to the market. No amount sells 1; max/all sell everything you hold.", List.of()));
         out.add(new Entry("sellall", "/sellall [items,to,sell] [!items,to,not,sell]", "Sells everything tradeable in your inventory, or one comma list of it; a leading ! excludes the list instead.", List.of()));
-        out.add(new Entry("handbuy", "/handbuy [amount|max]", "Buys more of the material in your hand.", List.of("hb")));
+        out.add(new Entry("handbuy", "/handbuy [amount|max]", "Buys more of the material in your hand (faction-territory market tax applies, §M24).", List.of("hb")));
         out.add(new Entry("handsell", "/handsell [amount|max|all]", "Sells the material in your hand.", List.of("hs")));
         out.add(new Entry("value", "/value <material> [amount]", "The buy and sell value of an amount of a material (1 when omitted).", List.of("val")));
         out.add(new Entry("handvalue", "/handvalue [amount|max]", "The value of the material in your hand — the whole held stack when the amount is omitted or max.", List.of("hv")));

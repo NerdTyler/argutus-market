@@ -328,6 +328,8 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
         p.sendMessage("§6" + key + "§e — book stock §f" + (long) Math.floor(service.store().shadowQty(key))
                 + "§e, buy §f" + fmt(service.buyUnit(key))
                 + "§e, sell §f" + fmt(service.sellUnit(key)) + "§e (shadow price, moves as the book trades).");
+        String taxNotice = plugin.purchaseTaxNotice(p); // §M24: quotes here must not hide the fee
+        if (taxNotice != null) p.sendMessage("§7" + taxNotice);
     }
 
     private void buy(Player p, String[] args, String label) {
@@ -343,22 +345,28 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
                 : parseQty(args[2]);
         if (want <= 0) { p.sendMessage("§cQuantity must be a positive number."); return; }
         if (VariantItems.create(key, 1) == null) { p.sendMessage("§c" + key + " cannot be held as an item."); return; }
-        var j = service.judgeBuy(p.getUniqueId(), key, want);
+        var tax = plugin.purchaseTaxAt(p); // §M24: fee to the claim owner where the buyer stands
+        var j = service.judgeBuy(p.getUniqueId(), key, want, tax);
         if (!j.ok()) { p.sendMessage("§c" + j.refusal()); pending.remove(p.getUniqueId()); return; }
         if (!confirmArmed(p, "buy", key, j.qty())) {
-            p.sendMessage("§eBuy " + j.qty() + "× " + key + " for " + fmt(j.total()) + (j.realMoney() ? "" : " backup credit")
+            p.sendMessage("§eBuy " + j.qty() + "× " + key + " for " + fmt(j.total())
+                    + (j.tax() > 0 ? " + " + fmt(j.tax()) + " market tax to " + j.taxFactionName() : "")
+                    + (j.realMoney() ? "" : " backup credit")
                     + "? Run /" + label + " buy " + args[1] + " " + args[2] + " again to confirm.");
             return;
         }
         pending.remove(p.getUniqueId());
-        var out = service.executeBuy(p.getUniqueId(), p.getName(), key, want, plugin.dayIndex(), System.currentTimeMillis());
+        var out = service.executeBuy(p.getUniqueId(), p.getName(), key, want, plugin.dayIndex(), System.currentTimeMillis(), tax);
         if (!out.ok()) { p.sendMessage("§c" + out.refusal()); return; }
         ItemStack delivery = VariantItems.create(key, out.qty());
         if (delivery != null) {
             var leftover = p.getInventory().addItem(delivery);
             leftover.values().forEach(it -> p.getWorld().dropItemNaturally(p.getLocation(), it));
         }
-        p.sendMessage("§aBought " + out.qty() + "× " + key + " for " + fmt(out.total()) + (out.realMoney() ? ". Balance: " : " backup credit. Balance: ")
+        p.sendMessage("§aBought " + out.qty() + "× " + key + " for " + fmt(out.total())
+                + (out.tax() > 0 ? " + " + fmt(out.tax()) + " market tax to " + out.taxFactionName() : "")
+                + (out.taxRefunded() ? " (market tax could not be collected — refunded)" : "")
+                + (out.realMoney() ? ". Balance: " : " backup credit. Balance: ")
                 + fmt(out.balanceAfter()) + ".");
     }
 

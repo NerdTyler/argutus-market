@@ -78,7 +78,7 @@ public final class MarketHub implements Listener {
         HubGrid.Entry e = new HubGrid.Entry(key, iconProbe == null ? null : iconProbe.getType().name(),
                 service.store().shadowQty(key), service.buyUnit(key), service.sellUnit(key));
         render(p, HubGrid.itemTitle(key), 45,
-                HubGrid.quantities(e, balanceLine(p), liveArm(s), service.tradingEnabled(), noticeLore()));
+                HubGrid.quantities(e, balanceLine(p), liveArm(s), service.tradingEnabled(), noticeLore(p)));
     }
 
     public void openXp(Player p) {
@@ -89,7 +89,7 @@ public final class MarketHub implements Listener {
         s.view("xp");
         s.selectedKey(MarketService.XP_KEY);
         render(p, HubGrid.XP_TITLE, 45,
-                HubGrid.xpView(xp, DivinityParityCommands.xpOf(p), balanceLine(p), liveArm(s), service.tradingEnabled(), noticeLore()));
+                HubGrid.xpView(xp, DivinityParityCommands.xpOf(p), balanceLine(p), liveArm(s), service.tradingEnabled(), noticeLore(p)));
     }
 
     public void openEnchants(Player p) {
@@ -114,7 +114,7 @@ public final class MarketHub implements Listener {
         HubGrid.Entry e = new HubGrid.Entry(key, ench == null ? null : "ENCHANTED_BOOK",
                 service.store().shadowQty(key), service.buyUnit(key), service.sellUnit(key));
         render(p, HubGrid.enchantTitle(key), 45,
-                HubGrid.enchantQuantities(e, held, max, balanceLine(p), liveArm(s), service.tradingEnabled(), noticeLore()));
+                HubGrid.enchantQuantities(e, held, max, balanceLine(p), liveArm(s), service.tradingEnabled(), noticeLore(p)));
     }
 
     private boolean doorOpen(Player p) {
@@ -204,8 +204,12 @@ public final class MarketHub implements Listener {
                 + (service.state() == MarketService.State.OUTAGE ? " §7backup credit" : "");
     }
 
-    private List<String> noticeLore() {
-        return service.tradingEnabled() ? List.of() : List.of("§cTrading is OFF (mirror mode) — browsing only");
+    private List<String> noticeLore(Player p) {
+        java.util.List<String> lore = new ArrayList<>();
+        if (!service.tradingEnabled()) lore.add("§cTrading is OFF (mirror mode) — browsing only");
+        String taxNotice = plugin.purchaseTaxNotice(p); // §M24: board/quantity quotes must not hide the fee
+        if (taxNotice != null) lore.add("§7" + taxNotice);
+        return List.copyOf(lore);
     }
 
     private String emptyText() {
@@ -353,7 +357,7 @@ public final class MarketHub implements Listener {
                     p.sendMessage("§c" + key + " cannot be held as an item.");
                     yield null;
                 }
-                yield service.judgeBuy(p.getUniqueId(), key, qty);
+                yield service.judgeBuy(p.getUniqueId(), key, qty, plugin.purchaseTaxAt(p)); // §M24
             }
             case "sell" -> {
                 // §M20 (GAP-22): the hub sells through the valued flow —
@@ -387,7 +391,7 @@ public final class MarketHub implements Listener {
             return;
         }
         s.arm(new HubGrid.Arm(action, key, j.qty(), j.total(), j.realMoney(), null,
-                System.currentTimeMillis() + HubGrid.ARM_TTL_MILLIS));
+                System.currentTimeMillis() + HubGrid.ARM_TTL_MILLIS, j.tax(), j.taxFactionName()));
         reopenCurrent(p);
     }
 
@@ -410,12 +414,15 @@ public final class MarketHub implements Listener {
             case BUY -> {
                 ItemStack delivery = VariantItems.create(plan.key(), plan.qty());
                 if (delivery == null) { p.sendMessage("§c" + plan.key() + " cannot be held as an item."); s.clearArm(); reopenCurrent(p); return; }
-                var out = service.executeBuy(p.getUniqueId(), p.getName(), plan.key(), plan.qty(), day, now);
+                var out = service.executeBuy(p.getUniqueId(), p.getName(), plan.key(), plan.qty(), day, now,
+                        plugin.purchaseTaxAt(p)); // §M24: judged where the buyer stands at execution
                 if (!out.ok()) { p.sendMessage("§c" + out.refusal()); s.clearArm(); reopenCurrent(p); return; }
                 delivery.setAmount(out.qty());
                 var left = p.getInventory().addItem(delivery);
                 left.values().forEach(st -> p.getWorld().dropItemNaturally(p.getLocation(), st));
                 p.sendMessage("§aBought " + out.qty() + "× " + plan.key() + " for " + HubGrid.fmt(out.total())
+                        + (out.tax() > 0 ? " + " + HubGrid.fmt(out.tax()) + " market tax to " + out.taxFactionName() : "")
+                        + (out.taxRefunded() ? " (market tax could not be collected — refunded)" : "")
                         + (out.realMoney() ? "" : " in backup credit") + ". Balance §f" + HubGrid.fmt(out.balanceAfter()) + "§a.");
             }
             case SELL -> {

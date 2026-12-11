@@ -62,9 +62,20 @@ public final class SharedMarketStore {
     /** One day's whole market table. */
     public record Snapshot(long day, Map<String, PricePoint> entries) {}
 
-    /** One player trade, as written to the persisted trade log. */
+    /**
+     * One player trade, as written to the persisted trade log.
+     * {@code tax} (§M24) is the faction purchase fee collected
+     * on top of the price — {@code delta} already includes it,
+     * so the log still reconciles against balance movement.
+     */
     public record TradeLogEntry(long day, String player, String playerId, String item,
-                                int qty, double unitPrice, double delta, double balanceAfter) {}
+                                int qty, double unitPrice, double delta, double balanceAfter,
+                                double tax, String taxFactionId, String taxFactionName) {
+        public TradeLogEntry(long day, String player, String playerId, String item,
+                             int qty, double unitPrice, double delta, double balanceAfter) {
+            this(day, player, playerId, item, qty, unitPrice, delta, balanceAfter, 0, null, null);
+        }
+    }
 
     /** The trade log is evidence, not an archive: the newest entries are kept. */
     public static final int TRADE_LOG_KEEP = 500;
@@ -885,6 +896,11 @@ public final class SharedMarketStore {
             em.put("unit", e.unitPrice());
             em.put("delta", e.delta());
             em.put("balance", e.balanceAfter());
+            if (e.tax() > 0) {
+                em.put("tax", e.tax());
+                em.put("tax-faction", e.taxFactionId());
+                em.put("tax-faction-name", e.taxFactionName());
+            }
             log.add(em);
         }
         m.put("trade-log", log);
@@ -952,7 +968,10 @@ public final class SharedMarketStore {
                         String.valueOf(em.get("player-id")),
                         String.valueOf(em.get("item")),
                         em.get("qty") instanceof Number n ? n.intValue() : 0,
-                        dnum(em.get("unit")), dnum(em.get("delta")), dnum(em.get("balance"))));
+                        dnum(em.get("unit")), dnum(em.get("delta")), dnum(em.get("balance")),
+                        dnum(em.get("tax")),
+                        em.get("tax-faction") instanceof String s ? s : null,
+                        em.get("tax-faction-name") instanceof String s ? s : null));
             }
             while (tradeLog.size() > TRADE_LOG_KEEP) tradeLog.remove(0);
         }

@@ -1263,3 +1263,84 @@ interleaved two-player multi-desk sequence returns the
 total money and every shadow to their starts; under a
 0.9 sell scale the round-trip loss equals the spread on
 the sell leg to 1e-4 — the spread is the only sink.
+
+## §M24 The faction purchase tax (0.4.4)
+
+Tyler's ruling, 2026-12-11: "actor location tax does still
+apply, add a tax to the market for factions?" / "if you are in
+a faction you pay a small fee for the market purchases?" —
+buying ITEMS while standing in a faction's claimed territory
+carries a small fee on top of the price, paid into that
+faction's treasury. It is a location tax, not a membership
+tax: the claim owner where the buyer stands collects, whoever
+the buyer is. Wilderness purchases are untaxed.
+
+**Rate.** One flat percent for every government in v1 —
+`market-tax.purchase-percent`, default **2.0** — with a
+per-government override map (`market-tax.rates.<govId>`) so
+varying it later is a config change, not a code change. The
+one baked-in exception is doctrine: an **Anarchist** state
+collects 0 (no state, no tax) unless the operator explicitly
+configures a rate for it. Negative configuration reads as 0.
+The fee is `round(total × percent)` to cents, half up;
+rounding lives entirely inside the fee, so the buyer pays
+exactly price + fee and the faction receives exactly the fee.
+
+**Scope.** Item buys only, at every door: `/market buy`,
+`/buy` + `/handbuy`, and the GUI hub. **Sells are untaxed**
+(Tyler said purchases). **XP trades and enchant trades are
+untaxed** — not material purchases. **Backup-credit (OUTAGE)
+purchases are untaxed**: the fee is real coin, and paying a
+faction treasury real coin out of IOU ledger credit would
+mint money; the tax resumes when the market is back on the
+real-money leg (MIRRORING modded trades, PROMOTED). The §M23
+settlement total itself never includes the fee — curve,
+shadow and historical totals are untouched.
+
+**Money order (conservation).** The judge fences price + fee
+against the balance together and the confirm prompt shows
+both ("for 100.0 + 2.0 market tax to Argutus"). Execution
+makes ONE withdrawal of the grand total, then pays the fee
+leg into the faction treasury through the reflective
+Factions seam. If that leg fails — Factions gone mid-trade,
+treasury refused, no collector wired — the fee **refunds to
+the buyer** and the purchase stands at the bare price: never
+blocked after the money moved, never destroyed (the
+Companies LOW-6 pattern). The completion message names the
+fee and the collecting faction, or the refund.
+
+**The seam.** `hook/FactionsHook`, house pattern, the
+market's first Factions dependency — reflective softdepend,
+transient absence retried, signature failure hard-cached
+with a distinguishing log line. The treasury leg is
+unitary-aware exactly as NPCs §82 wired it (fresh-apply the
+shared record, refuse-don't-guess on apply failure, write
+through after), so a fee collected on either server lands on
+the ONE shared faction record. With no ArgutusFactions
+installed the fee simply never applies and the market runs
+standalone exactly as before.
+
+**Records.** The trade log entry and the TRADE_BUY receipt
+(kind 30078 stream) gain additive `tax` / `tax-faction` /
+`tax-faction-name` (receipts also `tax-percent`) fields;
+`delta` and `balance-after` already include the fee, so the
+log reconciles and rebuild replay reproduces the entry
+exactly. Old readers ignore the new fields; old receipts
+replay as before.
+
+**Surfaces.** Confirm prompts (both text doors, GUI confirm
+tile with grand total), completion messages, the
+insufficient-funds refusal, quote doors (`/market info`,
+`/information`, `/value`, `/search`) and the GUI
+board/quantity headers all name the fee where one applies.
+Unit-quote placeholders remain the pre-tax book quote, as
+they are everywhere else.
+
+**Acceptance.** MarketTaxMathTest (rate resolution:
+flat default, anarchist zero, wilderness zero, override
+wins incl. anarchist, negatives clamp; cent rounding) +
+PurchaseTaxTest (fee judged and fenced with the price,
+collection conserves with one withdrawal, failed/unwired
+collection refunds and the purchase stands, wilderness is
+the pre-tax trade exactly, backup-credit buys untaxed) —
+285/285 both trees (274 pre-existing + 11 new).

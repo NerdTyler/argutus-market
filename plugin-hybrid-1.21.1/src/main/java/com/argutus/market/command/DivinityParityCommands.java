@@ -294,21 +294,27 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         String gate = service.itemGateError(key);
         if (gate != null) { p.sendMessage(gate); return; }
         if (VariantItems.create(key, 1) == null) { p.sendMessage("§c" + key + " cannot be held as an item."); return; }
-        var j = service.judgeBuy(p.getUniqueId(), key, want);
+        var tax = plugin.purchaseTaxAt(p); // §M24
+        var j = service.judgeBuy(p.getUniqueId(), key, want, tax);
         if (!j.ok()) { p.sendMessage("§c" + j.refusal()); pending.remove(p.getUniqueId()); return; }
         if (!confirmArmed(p, "buy", key + ":" + j.qty())) {
-            p.sendMessage("§eBuy " + j.qty() + "× " + key + " for " + fmt(j.total()) + (j.realMoney() ? "" : " backup credit") + "? Run " + echo + " again to confirm.");
+            p.sendMessage("§eBuy " + j.qty() + "× " + key + " for " + fmt(j.total())
+                    + (j.tax() > 0 ? " + " + fmt(j.tax()) + " market tax to " + j.taxFactionName() : "")
+                    + (j.realMoney() ? "" : " backup credit") + "? Run " + echo + " again to confirm.");
             return;
         }
         pending.remove(p.getUniqueId());
-        var out = service.executeBuy(p.getUniqueId(), p.getName(), key, want, plugin.dayIndex(), System.currentTimeMillis());
+        var out = service.executeBuy(p.getUniqueId(), p.getName(), key, want, plugin.dayIndex(), System.currentTimeMillis(), tax);
         if (!out.ok()) { p.sendMessage("§c" + out.refusal()); return; }
         ItemStack delivery = VariantItems.create(key, out.qty());
         if (delivery != null) {
             var leftover = p.getInventory().addItem(delivery);
             leftover.values().forEach(it -> p.getWorld().dropItemNaturally(p.getLocation(), it));
         }
-        p.sendMessage("§aBought " + out.qty() + "× " + key + " for " + fmt(out.total()) + ". Balance: " + fmt(out.balanceAfter()) + ".");
+        p.sendMessage("§aBought " + out.qty() + "× " + key + " for " + fmt(out.total())
+                + (out.tax() > 0 ? " + " + fmt(out.tax()) + " market tax to " + out.taxFactionName() : "")
+                + (out.taxRefunded() ? " (market tax could not be collected — refunded)" : "")
+                + ". Balance: " + fmt(out.balanceAfter()) + ".");
     }
 
     /**
@@ -459,6 +465,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         if (quote == null) { p.sendMessage("§cNo book price for " + key + "."); return; }
         p.sendMessage("§6" + key + "§e — book stock §f" + (long) Math.floor(service.store().shadowQty(key))
                 + "§e, buy §f" + fmt(service.buyUnit(key)) + "§e, sell §f" + fmt(service.sellUnit(key)) + "§e.");
+        String taxNotice = plugin.purchaseTaxNotice(p); // §M24
+        if (taxNotice != null) p.sendMessage("§7" + taxNotice);
     }
 
     private void value(Player p, String[] args, boolean hand) {
@@ -488,6 +496,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
         // §M20 (C-2): Divinity prints BOTH values; Argutus showed sell only.
         p.sendMessage("§6" + amount + "× " + key + "§e — sell value §f" + fmt(sell * amount) + "§e (" + fmt(sell) + " each)"
                 + (buy == null ? "" : "§e, buy value §f" + fmt(buy * amount) + "§e (" + fmt(buy) + " each)") + "§e.");
+        String taxNotice = plugin.purchaseTaxNotice(p); // §M24: buy value is pre-tax; say so where a fee applies
+        if (taxNotice != null) p.sendMessage("§7" + taxNotice);
     }
 
     private void search(Player p, String[] args) {
@@ -527,6 +537,8 @@ public final class DivinityParityCommands implements CommandExecutor, TabComplet
             p.sendMessage("§f" + key + " §7— buy §f" + fmt(service.buyUnit(key)) + "§7, sell §f" + fmt(service.sellUnit(key))
                     + "§7, stock §f" + (long) Math.floor(service.store().shadowQty(key)));
         }
+        String taxNotice = plugin.purchaseTaxNotice(p); // §M24
+        if (taxNotice != null) p.sendMessage("§7" + taxNotice);
     }
 
     // ------------------------------------------------------------ the XP market (§M12)

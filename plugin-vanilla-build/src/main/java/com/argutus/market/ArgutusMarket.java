@@ -6,6 +6,8 @@ import com.argutus.market.command.MailCommands;
 import com.argutus.market.command.MarketCommands;
 import com.argutus.market.command.SellInspector;
 import com.argutus.market.hook.DePlaceholderExpansion;
+import com.argutus.market.hook.FactionsHook;
+import com.argutus.market.logic.MarketTaxMath;
 import com.argutus.market.logic.ItemAliases;
 import com.argutus.market.economy.DivinityBookExport;
 import com.argutus.market.economy.DivinityEconomyPort;
@@ -42,6 +44,7 @@ import net.milkbowl.vault.economy.Economy;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
+import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -103,6 +106,8 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
     private MailService mailService;
     /** §M20 (0.4.0): Divinity's shorthand alias tables — loaded at enable, reloaded by the Divinity import. */
     private ItemAliases itemAliases = ItemAliases.empty();
+    /** §M24 (0.4.4): the Factions seam for the purchase tax — reflective, softdepend, standalone-safe. */
+    private FactionsHook factionsHook;
     private MarketCommands marketCommands;
     private DivinityParityCommands parityCommands;
     private NostrSigner signer;
@@ -247,6 +252,12 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
         // then mirrors + broadcasts with every trade refused,
         // while the live market keeps the trading job (§M7).
         service.setTradingEnabled(getConfig().getBoolean("market.trading-enabled", true));
+        // §M24 (0.4.4): the faction purchase tax. The hook is
+        // reflective and retries transient absence (this plugin
+        // loadbefore Factions, so it enables first); with no
+        // Factions at all the fee simply never applies.
+        factionsHook = new FactionsHook(getLogger());
+        service.setTaxCollector((tax, fee) -> factionsHook.treasuryDeposit(tax.factionId(), fee));
         if (!service.tradingEnabled()) {
             getLogger().warning("ArgutusMarket: market.trading-enabled is FALSE — MIRROR MODE: this instance mirrors DivinityEconomy, sweeps balances, and broadcasts its price book, but every trade refuses; trading still runs through the live market.");
         }
@@ -643,6 +654,39 @@ public final class ArgutusMarket extends JavaPlugin implements Listener {
                 getConfig().getBoolean("sell-rules.damage-scaling", true),
                 getConfig().getBoolean("sell-rules.ignore-named-items", true),
                 getConfig().getBoolean("sell-rules.refuse-enchanted-items", true));
+    }
+
+    /**
+     * The §M24 purchase-tax context where this player stands:
+     * the claim-owning faction and the percent its government
+     * collects (config read fresh, the sell-rules discipline, so
+     * /reload config lands live). Null in wilderness, with no
+     * Factions, or at a zero rate — the buy then runs exactly
+     * as it did before 0.4.4.
+     */
+    public MarketService.PurchaseTax purchaseTaxAt(Player p) {
+        if (p == null || factionsHook == null) return null;
+        FactionsHook.FactionInfo owner = factionsHook.claimOwnerAt(p.getLocation());
+        if (owner == null) return null;
+        Map<String, Double> overrides = new LinkedHashMap<>();
+        var rates = getConfig().getConfigurationSection("market-tax.rates");
+        if (rates != null) {
+            for (String gov : rates.getKeys(false)) overrides.put(gov, rates.getDouble(gov));
+        }
+        double percent = MarketTaxMath.percentFor(owner.governmentId(),
+                getConfig().getDouble("market-tax.purchase-percent", MarketTaxMath.DEFAULT_PERCENT),
+                overrides);
+        if (percent <= 0) return null;
+        return new MarketService.PurchaseTax(owner.id(), owner.name(), owner.governmentId(), percent);
+    }
+
+    /** The one-line tax notice for quote surfaces, or null where no fee applies here. */
+    public String purchaseTaxNotice(Player p) {
+        MarketService.PurchaseTax tax = purchaseTaxAt(p);
+        if (tax == null) return null;
+        String pct = tax.percent() == Math.rint(tax.percent())
+                ? String.valueOf((long) tax.percent()) : String.valueOf(tax.percent());
+        return "Market tax here: " + pct + "% to " + tax.factionName() + " on purchases.";
     }
 
     /** The config half of the admin /reload door (§M20, GAP-12): re-read config.yml and re-apply the live-read settings. */
