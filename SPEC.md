@@ -1177,3 +1177,247 @@ GUI hub parses no typed item names (it renders the book
 as a grid), and the %de_*% placeholder resolver is an
 operator-config surface, not a player door — both
 deliberately untouched.
+
+## §M23 Curve-integrated settlement — the money-printer fix (0.4.3)
+
+Audit B1 (2026-12-07, CRITICAL): in standalone mode — the
+shipped default — every trade settled its whole quantity at
+the PRE-TRADE quote, and the shadow moved only after payment.
+With buy/sell scales both 1.0, a sell→buyback round trip over
+the same items profited ≈4,047 per 640-unit cycle at the
+reference seed, repeatable forever: the economy did not
+conserve money across a trade cycle. Tyler's ruling
+(2026-12-08): price the impact INTO the trade, and hold the
+fix to a conservation test — the sum of balances after a
+closed cycle must equal the sum before, faucets aside.
+
+**The settlement rule.** A trade of n units settles for the
+integral of the item's own anchored curve over the shadow
+travel the trade causes: ∫ anchorPrice × (anchorQty/q)^e dq
+from the current shadow to the post-trade shadow (a sell
+adds n; a buy draws n down — the curve below the book's
+display floor is real scarcity pricing, so a book-draining
+buy prices its full quantity; the shadow itself still lands
+on the floor in the store, exactly as before). Each
+successive unit settles at the price the units before it
+pushed the curve to. After the trade the shadow price lands
+where it always landed: the curve, its anchors, its
+elasticity and the shadow's movement are UNCHANGED — only
+settlement math changed. The port scales (buy/sell) still
+multiply the settled total, so a declared spread remains a
+real sink; at the standalone 1.0/1.0 scales a round trip over
+the same interval nets exactly zero, and the round-trip
+"loss" versus the old flat pricing is the slippage the
+trader now eats on their own trade — the difference the old
+code minted is simply never created.
+
+**The seams.** `logic/PriceMath.integratedTotal` is the pure
+integral (log form at e=1, flat at e=0/degenerate anchors,
+finite to a zero shadow for e<1). `store/SharedMarketStore
+.curve(key)` exposes the identical anchor selection
+`mimicPrice` evaluates — admin override → snapshot entry;
+reference basis at the reference seed/elasticity for modded
+keys — plus the current shadow, so settlement integrates the
+very curve a quote came from. In `service/MarketService`
+every judge/execute settles through it: `judgeBuy` (and
+`executeBuy`, which re-judges), `judgeSell`,
+`executeSellMoney`, the XP desk (`judgeXpBuy`/
+`executeXpBuy`, `judgeXpSell`/`executeXpSellMoney`) and the
+enchant desk (`judgeEnchantBuy`/`executeEnchantBuy`,
+`judgeEnchantSell`/`executeEnchantSellMoney`). A judgement's
+unit price is now the settled AVERAGE unit (marginal quotes
+remain what `buyUnit`/`sellUnit` display). Durability-valued
+(priced) sells keep their per-unit proportions: the priced
+core `executeSellPriced` — the one scaling point flat sells
+also settle through, via `executeSellMoney` — scales the
+caller's total by the ratio (integrated average ÷ flat
+quote) at the executed quantity, and `judgeSellPriced`
+applies the same ratio at the judged quantity, so confirm
+and execution agree whenever the shadow hasn't moved
+between them.
+
+**What did NOT change.** The daily sell cap's slicing
+mechanics are byte-identical (judges still slice quantity
+against the flat marginal unit; the settled total of a
+sliced sale now lands under the cap instead of exactly on
+it — the cap is a maximum and still binds). Finding B2 (the
+aggregate cap hole) is untouched, deliberately: the executes
+gained no new cap re-checks. Player-to-player transfers,
+mail escrow, outage settlement of earned ledger balances and
+the rebuild's replay of recorded historical totals involve
+no market pricing and are untouched. The federation trend
+overlay (§M11) is a bounded display adjustment on
+`bookQuote`; settlement integrates the local book curve —
+follow mode is inert in the shipped configuration, and this
+section does not change that.
+
+**Acceptance (MintFixConservationTest, both trees).** The
+audit's worked example is dead: selling 640 at the reference
+seed settles for 3,440.59 (the integral), the buyback costs
+exactly the same, net zero. Sell→buy and buy→sell round
+trips conserve exactly (tolerance 1e-6, declared in the
+test) across items, the XP desk and the enchant desk at
+quantities 1–640; a full-drain buy→sell round trip LOSES
+the scarcity tail (≈ −190 on the audit's book); an
+interleaved two-player multi-desk sequence returns the
+total money and every shadow to their starts; under a
+0.9 sell scale the round-trip loss equals the spread on
+the sell leg to 1e-4 — the spread is the only sink.
+
+## §M24 The faction purchase tax (0.4.4)
+
+Tyler's ruling, 2026-12-11: "actor location tax does still
+apply, add a tax to the market for factions?" / "if you are in
+a faction you pay a small fee for the market purchases?" —
+buying ITEMS while standing in a faction's claimed territory
+carries a small fee on top of the price, paid into that
+faction's treasury. It is a location tax, not a membership
+tax: the claim owner where the buyer stands collects, whoever
+the buyer is. Wilderness purchases are untaxed.
+
+**Rate.** One flat percent for every government in v1 —
+`market-tax.purchase-percent`, default **2.0** — with a
+per-government override map (`market-tax.rates.<govId>`) so
+varying it later is a config change, not a code change. The
+one baked-in exception is doctrine: an **Anarchist** state
+collects 0 (no state, no tax) unless the operator explicitly
+configures a rate for it. Negative configuration reads as 0.
+The fee is `round(total × percent)` to cents, half up;
+rounding lives entirely inside the fee, so the buyer pays
+exactly price + fee and the faction receives exactly the fee.
+
+**Scope.** Item buys only, at every door: `/market buy`,
+`/buy` + `/handbuy`, and the GUI hub. **Sells are untaxed**
+(Tyler said purchases). **XP trades and enchant trades are
+untaxed** — not material purchases. **Backup-credit (OUTAGE)
+purchases are untaxed**: the fee is real coin, and paying a
+faction treasury real coin out of IOU ledger credit would
+mint money; the tax resumes when the market is back on the
+real-money leg (MIRRORING modded trades, PROMOTED). The §M23
+settlement total itself never includes the fee — curve,
+shadow and historical totals are untouched.
+
+**Money order (conservation).** The judge fences price + fee
+against the balance together and the confirm prompt shows
+both ("for 100.0 + 2.0 market tax to Argutus"). Execution
+makes ONE withdrawal of the grand total, then pays the fee
+leg into the faction treasury through the reflective
+Factions seam. If that leg fails — Factions gone mid-trade,
+treasury refused, no collector wired — the fee **refunds to
+the buyer** and the purchase stands at the bare price: never
+blocked after the money moved, never destroyed (the
+Companies LOW-6 pattern). The completion message names the
+fee and the collecting faction, or the refund.
+
+**The seam.** `hook/FactionsHook`, house pattern, the
+market's first Factions dependency — reflective softdepend,
+transient absence retried, signature failure hard-cached
+with a distinguishing log line. The treasury leg is
+unitary-aware exactly as NPCs §82 wired it (fresh-apply the
+shared record, refuse-don't-guess on apply failure, write
+through after), so a fee collected on either server lands on
+the ONE shared faction record. With no ArgutusFactions
+installed the fee simply never applies and the market runs
+standalone exactly as before.
+
+**Records.** The trade log entry and the TRADE_BUY receipt
+(kind 30078 stream) gain additive `tax` / `tax-faction` /
+`tax-faction-name` (receipts also `tax-percent`) fields;
+`delta` and `balance-after` already include the fee, so the
+log reconciles and rebuild replay reproduces the entry
+exactly. Old readers ignore the new fields; old receipts
+replay as before.
+
+**Surfaces.** Confirm prompts (both text doors, GUI confirm
+tile with grand total), completion messages, the
+insufficient-funds refusal, quote doors (`/market info`,
+`/information`, `/value`, `/search`) and the GUI
+board/quantity headers all name the fee where one applies.
+Unit-quote placeholders remain the pre-tax book quote, as
+they are everywhere else.
+
+**Acceptance.** MarketTaxMathTest (rate resolution:
+flat default, anarchist zero, wilderness zero, override
+wins incl. anarchist, negatives clamp; cent rounding) +
+PurchaseTaxTest (fee judged and fenced with the price,
+collection conserves with one withdrawal, failed/unwired
+collection refunds and the purchase stands, wilderness is
+the pre-tax trade exactly, backup-credit buys untaxed) —
+285/285 both trees (274 pre-existing + 11 new).
+
+## §M25 The market-maker reserve fund (0.4.5)
+
+No burned money (Tyler, 2026-12-11: "never let the money just
+disappear / make it go where it is meant to go"). The system
+shop's buy sink and sell mint are a deliberate pair with no
+named counterparty; the reserve names it. **Every buy's price
+leg credits the reserve; every sell's payment debits it** — all
+six executes (item buy, item sell priced core, XP buy/sell,
+enchant buy/sell), so player money + reserve is conserved
+exactly and no coin appears or disappears unnamed. The §M24
+purchase-tax leg is NOT reserve money (it already goes to its
+faction). Two signed balances, one per money leg
+(`reserve-real` / `reserve-backup` in the shared book, additive
+keys): backup-credit IOU never mixes with real coin.
+
+**Floor: none, by design.** The reserve starts at 0 and may go
+negative; a negative reserve is exactly the net coin the market
+maker has issued. A zero floor was assessed and refused: it
+would block the first sell ever (reserve starts empty), or
+require seeding the reserve with invented coin, or partial-pay
+sells — each breaks conservation, the curve, or settlement, and
+no design number may be retuned to make room for it. The
+reserve is accounting, not a gate: prices, curve, shadow,
+scales, caps and §M23 settlement math are byte-untouched, and
+the §M23 conservation acceptance stands as written (a round
+trip now also returns the reserve to its start).
+
+**Records.** TRADE_BUY/TRADE_SELL receipts gain additive
+`reserve-after` / `reserve-leg` fields; rebuild replay applies
+the recorded after-value, old receipts replay as before (reserve
+0). **Surfaces.** `/market status` and the GUI hub balance lore
+announce the reserve and the rule ("buys credit it, sells debit
+it; negative = net issued"); per-trade messages are unchanged
+(the receipt is the per-trade record). **Acceptance.**
+ReserveFundTest (buy credits / sell debits / round trip
+conserves player+reserve; sell-first goes negative unblocked;
+tax leg excluded; backup leg separate; book persistence).
+
+## §M26 Uniform purchase-tax rate + outage tax owed (0.4.6)
+
+Tyler (2026-12-11): "caesar sets his rate based on how his
+faction type works" + "make sure the npcs pay it as well" +
+"fix them" (outage escape). The §M24 flat 2% is retired.
+**Rate:** the uniform rate by faction type — fascist 10%;
+monarchy/junta/theocracy/feudal/technocracy/republic/
+collective 5%; oligarchy 1%; anarchist/warband/wilderness/
+unknown 0. **Single source:** ArgutusCompanies config
+`climate.<government>.tax-rate`, read live by the host at
+judge time; the MarketTaxMath table only mirrors the shipped
+defaults for standalone operation. Legacy
+`market-tax.purchase-percent` / `market-tax.rates` are
+deprecated, ignored, warned once. Warband drops 2% -> 0.
+
+**Outage tax owed:** a backup-credit buy now judges the fee
+at the uniform rate, shows it in every confirm (text doors,
+GUI arm lore: "+ X market tax owed to F, collected when real
+money returns"), and records it as a debt in the buyer's
+shard (`tax-owed`, merged per collector faction) instead of
+charging IOU credit into a treasury (which would mint) or
+waiving it (which burned the faction's due). Collection:
+settlement sweep post-deposit (and on sweep cadence while
+debts remain), and at the next real transaction (real buy
+collects first; real sell collects after deposit). Partial
+collection lands what the real balance covers; the remainder
+stays owed. Collector failure refunds the withdrawal, debt
+stands. Receipts gain additive `tax-owed` fields; collection
+emits a TAX_OWED_COLLECTED receipt. Money is never minted
+or burned by this path.
+
+**NPC-pay audit:** NPC citizens/companies have no Market buy
+door — every executeBuy caller is a player door (text, parity,
+GUI) judged at the buyer's location; NPC market activity runs
+through NPCs/Companies exchange surfaces, taxed at the uniform
+rate in that slice (NPCs 1.5.63). No NPC escape exists in this
+tree; if an NPC buy door is ever added it must pass a
+PurchaseTax context like every player door.

@@ -87,6 +87,11 @@ public final class MarketRebuild {
                 double balanceAfter = Double.parseDouble(d.getOrDefault("balance-after", "0"));
                 if (!real) c.beginOutageIfNeeded(day); // the live store's gate opened the period before the trade
                 c.applyShadow(item, Double.parseDouble(d.getOrDefault("shadow-after", "0")));
+                // §M25: the reserve after-value replays exactly; old
+                // receipts carry no reserve fields and leave it at 0.
+                if (d.containsKey("reserve-after"))
+                    c.applyReserve(!"backup".equals(d.get("reserve-leg")),
+                            Double.parseDouble(d.get("reserve-after")));
                 if (real) {
                     c.applyKnownBalance(player, balanceAfter, e.timestampMillis());
                     if (c.promoted()) c.setLiveBalance(player, balanceAfter);
@@ -97,9 +102,16 @@ public final class MarketRebuild {
                     c.applySoldToday(player, Long.parseLong(d.getOrDefault("sold-day", "0")),
                             Double.parseDouble(d.get("sold-today-after")));
                 }
-                double delta = MarketEvent.TRADE_BUY.equals(e.type()) ? -total : total;
+                // §M24: a taxed buy's balance moved by price + fee;
+                // the replayed log entry carries both, exactly as
+                // the live execute wrote it. Old receipts have no
+                // tax fields and replay as before.
+                double tax = MarketEvent.TRADE_BUY.equals(e.type())
+                        ? Double.parseDouble(d.getOrDefault("tax", "0")) : 0;
+                double delta = MarketEvent.TRADE_BUY.equals(e.type()) ? -(total + tax) : total;
                 c.logTrade(new SharedMarketStore.TradeLogEntry(day, d.getOrDefault("name", "?"),
-                        player.toString(), item, qty, unit, delta, balanceAfter));
+                        player.toString(), item, qty, unit, delta, balanceAfter,
+                        tax, d.get("tax-faction"), d.get("tax-faction-name")));
             }
             case MarketEvent.SETTLE -> {
                 UUID player = UUID.fromString(d.get("player"));

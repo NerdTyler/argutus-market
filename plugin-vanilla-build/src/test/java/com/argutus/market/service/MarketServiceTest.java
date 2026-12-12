@@ -1,6 +1,7 @@
 package com.argutus.market.service;
 
 import com.argutus.market.economy.EconomyPort;
+import com.argutus.market.logic.PriceMath;
 import com.argutus.market.store.SharedMarketStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -317,7 +318,9 @@ class MarketServiceTest {
         var out = s.executeSellMoney(a, "A", MODDED, 10, 100, T0 + 1);
         assertTrue(out.ok());
         assertTrue(out.realMoney());
-        assertEquals(20.0, port.balance(a), EPS);                  // Divinity money, live
+        // §M23 (0.4.3): the sale settles for the reference-curve integral ∫₁₀₀¹¹⁰
+        // of the 2.0 basis (≈19.52 Divinity money, live), not 10 × 2.0 flat.
+        assertEquals(PriceMath.integratedTotal(2.0, 100, 100, 110, 0.5), port.balance(a), EPS);
         assertEquals(0.0, s.store().ledgerBalance(a), EPS);        // the ledger was never touched
     }
 }

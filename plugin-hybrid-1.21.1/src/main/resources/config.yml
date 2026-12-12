@@ -134,6 +134,21 @@ federation:
     plausibility-factor: 5.0
     plausibility-windows-to-flag: 2
 
+# FACTION PURCHASE TAX (§M24, 0.4.4): buying items while
+# standing in a faction's claimed territory carries a small
+# fee ON TOP of the price, paid into that faction's treasury.
+# Wilderness purchases are untaxed; sells, XP trades and
+# enchant trades are untaxed; backup-credit (outage) purchases
+# are untaxed because the fee is real coin and IOU credit must
+# not mint it. Needs ArgutusFactions — without it the fee
+# simply never applies and the market runs standalone.
+# market-tax: DEPRECATED (§M26, 0.4.6). The purchase tax rate is
+# the uniform rate by faction type, single-sourced from
+# ArgutusCompanies config climate.<government>.tax-rate
+# (fascist 10%, most governments 5%, oligarchy 1%,
+# anarchist/warband/wilderness 0). Legacy purchase-percent /
+# rates keys here are ignored (one warning logged).
+
 # The shared store (§M8): ONE directory both server instances
 # read/write for the cross-server book. Relative paths resolve
 # under this plugin's data folder; an absolute path is used as-is.

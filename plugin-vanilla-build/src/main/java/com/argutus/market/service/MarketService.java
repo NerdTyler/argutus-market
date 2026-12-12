@@ -7,6 +7,7 @@ import com.argutus.market.event.MarketEvent;
 import com.argutus.market.event.NoOpEventLog;
 import com.argutus.market.logic.BackupMarketMath;
 import com.argutus.market.logic.ItemKeys;
+import com.argutus.market.logic.MarketTaxMath;
 import com.argutus.market.logic.PriceMath;
 import com.argutus.market.store.SharedMarketStore;
 
@@ -71,14 +72,60 @@ public final class MarketService {
         void onHandback();
     }
 
-    /** A judged trade: the numbers a confirm prompt shows and an execution re-derives. */
-    public record Judgement(boolean ok, String refusal, int qty, double unitPrice, double total, boolean realMoney) {
+    /**
+     * A judged trade: the numbers a confirm prompt shows and an
+     * execution re-derives. {@code tax} is the §M24 faction
+     * purchase fee judged ON TOP of {@code total} (0 on every
+     * non-buy judgement and whenever no faction collects);
+     * {@code total} itself never includes it, so settlement math
+     * and historical totals are untouched.
+     */
+    public record Judgement(boolean ok, String refusal, int qty, double unitPrice, double total, boolean realMoney,
+                            double tax, String taxFactionName, double taxOwed) {
+        public Judgement(boolean ok, String refusal, int qty, double unitPrice, double total, boolean realMoney,
+                         double tax, String taxFactionName) {
+            this(ok, refusal, qty, unitPrice, total, realMoney, tax, taxFactionName, 0);
+        }
+        public Judgement(boolean ok, String refusal, int qty, double unitPrice, double total, boolean realMoney) {
+            this(ok, refusal, qty, unitPrice, total, realMoney, 0, null, 0);
+        }
         static Judgement refuse(String why) { return new Judgement(false, why, 0, 0, 0, false); }
+        /** What the buyer actually pays: price + purchase tax. */
+        public double grandTotal() { return total + tax; }
     }
 
-    /** An executed trade's outcome; the command layer renders it and moves the physical items. */
-    public record TradeOutcome(boolean ok, String refusal, int qty, double unitPrice, double total, double balanceAfter, boolean realMoney) {
+    /**
+     * An executed trade's outcome; the command layer renders it
+     * and moves the physical items. {@code tax} is the §M24 fee
+     * actually COLLECTED into the faction treasury (0 when none
+     * applied, and 0 when collection failed and the fee was
+     * refunded — {@code taxRefunded} says which).
+     */
+    public record TradeOutcome(boolean ok, String refusal, int qty, double unitPrice, double total, double balanceAfter, boolean realMoney,
+                               double tax, String taxFactionName, boolean taxRefunded, double taxOwed) {
+        public TradeOutcome(boolean ok, String refusal, int qty, double unitPrice, double total, double balanceAfter, boolean realMoney,
+                            double tax, String taxFactionName, boolean taxRefunded) {
+            this(ok, refusal, qty, unitPrice, total, balanceAfter, realMoney, tax, taxFactionName, taxRefunded, 0);
+        }
+        public TradeOutcome(boolean ok, String refusal, int qty, double unitPrice, double total, double balanceAfter, boolean realMoney) {
+            this(ok, refusal, qty, unitPrice, total, balanceAfter, realMoney, 0, null, false, 0);
+        }
         static TradeOutcome refuse(String why) { return new TradeOutcome(false, why, 0, 0, 0, 0, false); }
+    }
+
+    /**
+     * The §M24 purchase-tax context for one buy, resolved by the
+     * HOST from the buyer's location (this layer is Bukkit-free):
+     * the claim-owning faction where the buyer stands and the
+     * percent its government collects. Null context = wilderness,
+     * no Factions, or a zero rate — no fee, exactly the pre-0.4.4
+     * trade.
+     */
+    public record PurchaseTax(UUID factionId, String factionName, String governmentId, double percent) {}
+
+    /** The host's hand for paying a collected fee into the faction treasury; true only when it landed. */
+    public interface TaxCollector {
+        boolean collect(PurchaseTax tax, double fee);
     }
 
     public record HandbackResult(boolean ok, String message, int playersTransferred) {}
@@ -537,6 +584,86 @@ public final class MarketService {
         if (trendSource != null) trendSource.recordTrade(key, qty, buy);
     }
 
+    // ------------------------------------------------------------ §M24 faction purchase tax (0.4.4)
+
+    private TaxCollector taxCollector;
+
+    /** Host wiring for the §M24 fee's treasury leg; unset = a judged fee can never collect, so it refunds (never destroys). */
+    public void setTaxCollector(TaxCollector collector) {
+        this.taxCollector = collector;
+    }
+
+    /**
+     * The fee a buy judgement carries at the uniform rate
+     * (§M26). On the real-money leg it is charged on top now.
+     * On the backup-credit leg it is NOT charged from IOU credit
+     * (paying a treasury real coin out of IOU would mint) — it
+     * is judged as tax OWED, shown in the confirm, recorded
+     * against the buyer at execution, and collected from their
+     * real balance when real money returns. Never minted,
+     * never burned, never quietly waived.
+     */
+    private static double purchaseFee(PurchaseTax tax, double total) {
+        if (tax == null) return 0;
+        return MarketTaxMath.fee(total, tax.percent());
+    }
+
+    /**
+     * Collect a player's outstanding §M26 tax debts from their
+     * REAL balance, paying each collector faction. Partial
+     * collection is honest: what the balance covers lands, the
+     * remainder stays owed. A collector leg that fails refunds
+     * the withdrawal and the debt stands. Returns the total
+     * collected. Real-money states only — in OUTAGE there is no
+     * real balance to collect from.
+     */
+    public double collectOwedTax(UUID player, String playerName, long day, long nowMillis) {
+        if (!realMoneyLeg()) return 0;
+        var owed = store.taxOwed(player);
+        if (owed.isEmpty()) return 0;
+        double collectedTotal = 0;
+        var remaining = new java.util.ArrayList<SharedMarketStore.TaxOwed>();
+        for (var debt : owed) {
+            double pay = Math.min(debt.amount(), Math.max(0, Math.floor(economy.balance(player) * 100.0) / 100.0));
+            boolean landed = false;
+            if (pay > 0 && economy.withdraw(player, pay)) {
+                PurchaseTax ctx = null;
+                try {
+                    ctx = new PurchaseTax(UUID.fromString(debt.factionId()), debt.factionName(),
+                            debt.governmentId(), debt.percent());
+                } catch (IllegalArgumentException bad) { /* unparseable collector: refund below, debt stands */ }
+                landed = ctx != null && taxCollector != null && taxCollector.collect(ctx, pay);
+                if (!landed) {
+                    if (!economy.deposit(player, pay)) {
+                        logger.severe("ArgutusMarket: owed purchase tax of " + fmt(pay) + " to "
+                                + debt.factionName() + " could neither collect nor refund to " + playerName
+                                + " - operator action needed.");
+                    }
+                    pay = 0;
+                }
+            } else {
+                pay = 0;
+            }
+            if (pay > 0) {
+                collectedTotal += pay;
+                logger.info("ArgutusMarket: collected owed purchase tax " + fmt(pay) + " from " + playerName
+                        + " to " + debt.factionName() + " (outage debt, §M26).");
+                emit(MarketEvent.TRADE_BUY, data(
+                        "player", player.toString(), "name", playerName, "item", "TAX_OWED_COLLECTED",
+                        "qty", "0", "unit", "0", "total", "0", "real", "1", "day", String.valueOf(day),
+                        "tax", EventData.num(pay), "tax-faction", debt.factionId(),
+                        "tax-faction-name", debt.factionName(), "tax-percent", EventData.num(debt.percent()),
+                        "balance-after", EventData.num(economy.balance(player))), nowMillis);
+            }
+            double left = Math.round((debt.amount() - pay) * 100.0) / 100.0;
+            if (left > 0) remaining.add(new SharedMarketStore.TaxOwed(debt.factionId(), debt.factionName(),
+                    debt.governmentId(), left, debt.percent(), debt.day()));
+        }
+        store.setTaxOwed(player, remaining);
+        if (collectedTotal > 0) store.refreshKnownBalance(player, economy.balance(player), nowMillis);
+        return collectedTotal;
+    }
+
     public Double buyUnit(String key) {
         Double q = bookQuote(key);
         return q == null ? null : BackupMarketMath.playerBuyUnit(q, economy.buyScale());
@@ -545,6 +672,67 @@ public final class MarketService {
     public Double sellUnit(String key) {
         Double q = bookQuote(key);
         return q == null ? null : BackupMarketMath.playerSellUnit(q, economy.sellScale());
+    }
+
+    // ------------------------------------------------------------ §M23 curve-integrated settlement (0.4.3)
+
+    /**
+     * The §M23 settlement total for trading {@code qty} units of
+     * {@code key} BEFORE the economy port's scale: the integral
+     * of the item's own anchored curve over the shadow travel
+     * the trade causes — a sell adds the full quantity to the
+     * shadow, a buy draws it down by the full traded quantity
+     * (the curve below the book's display floor is real scarcity
+     * pricing; the shadow itself still lands on the floor in the
+     * store exactly as before — only settlement reads deeper).
+     * Each successive unit settles at the price the units before
+     * it pushed the curve to, so a round trip over the same
+     * shadow interval costs exactly what it pays: the pre-0.4.3
+     * flat settlement (whole quantity at the pre-trade quote,
+     * shadow moving only after payment) minted the difference,
+     * repeatably (audit B1). Null exactly when the book cannot
+     * price the key — the same condition bookQuote answers null
+     * for, the federation trend overlay aside (follow mode's
+     * bounded display adjustment is not integrated; federation
+     * pricing is inert in the shipped configuration).
+     */
+    private Double curveTotal(String key, int qty, boolean buy) {
+        if (qty <= 0) return 0.0;
+        SharedMarketStore.Curve c = store.curve(key);
+        if (c == null) return null;
+        double to = buy ? c.shadowQty() - qty : c.shadowQty() + qty;
+        return PriceMath.integratedTotal(c.anchorPrice(), c.anchorQty(), c.shadowQty(), to, c.elasticity());
+    }
+
+    /** A buy's settlement total with the port's buy scale applied — the curve total, or the flat quote total where the book has no curve (defensive; a non-null quote implies a curve). */
+    private double buySettlementTotal(String key, int qty, double quote) {
+        Double settled = curveTotal(key, qty, true);
+        return settled != null ? settled * economy.buyScale()
+                : qty * BackupMarketMath.playerBuyUnit(quote, economy.buyScale());
+    }
+
+    /** A sell's settlement total with the port's sell scale applied — the curve total, or the flat quote total where the book has no curve (defensive; a non-null quote implies a curve). */
+    private double sellSettlementTotal(String key, int qty, double quote) {
+        Double settled = curveTotal(key, qty, false);
+        return settled != null ? settled * economy.sellScale()
+                : qty * BackupMarketMath.playerSellUnit(quote, economy.sellScale());
+    }
+
+    /**
+     * The §M23 ratio between the curve-integrated average unit
+     * and the flat pre-trade quote for a sell of {@code qty}:
+     * durability-valued (priced) sells scale their caller's
+     * total by it, so the per-unit durability proportions the
+     * caller valued survive untouched while the quantity impact
+     * is priced in. The port's sell scale cancels in the ratio
+     * (it multiplies both totals). 1.0 when the book cannot
+     * price the key or the quote is not positive.
+     */
+    private double sellCurveRatio(String key, int qty, double quote) {
+        if (qty <= 0 || quote <= 0) return 1.0;
+        Double settled = curveTotal(key, qty, false);
+        if (settled == null) return 1.0;
+        return settled / (qty * quote);
     }
 
     /** The balance the /market balance door reports, per state. */
@@ -560,25 +748,46 @@ public final class MarketService {
         return store.ledgerBalance(player);
     }
 
+    /** §M25: the market-maker reserve for a money leg — buys credit it, sells debit it; signed, no floor (negative = net issued). */
+    public double reserveBalance(boolean real) { return store.reserveBalance(real); }
+
     // ------------------------------------------------------------ trades (money cores; the command layer moves items)
 
     public Judgement judgeBuy(UUID player, String key, int wantQty) {
+        return judgeBuy(player, key, wantQty, null);
+    }
+
+    /**
+     * Judge an item buy with its §M24 purchase-tax context: the
+     * fee rides on top of the settlement total, the balance
+     * fence judges price + fee together, and the confirm prompt
+     * shows both. A null context is the pre-0.4.4 trade exactly.
+     */
+    public Judgement judgeBuy(UUID player, String key, int wantQty, PurchaseTax tax) {
         String gate = tradingRefusal();
         if (gate != null) return Judgement.refuse(gate);
         Double quote = bookQuote(key);
         if (quote == null) return Judgement.refuse(key + " is not traded here (no snapshot entry, no reference basis).");
         int qty = BackupMarketMath.buyQtyBounded(Math.min(wantQty, settings.maxQty()), store.shadowQty(key));
         if (qty <= 0) return Judgement.refuse("The book holds no " + key + " stock right now.");
-        double unit = BackupMarketMath.playerBuyUnit(quote, economy.buyScale());
-        double total = qty * unit;
+        double total = buySettlementTotal(key, qty, quote); // §M23: the quantity's own price impact is priced in
+        double unit = total / qty; // the settled average unit (the marginal quote is buyUnit's display)
         boolean real = realMoneyLeg();
+        double judgedFee = purchaseFee(tax, total);
+        double fee = real ? judgedFee : 0;          // charged now (real leg)
+        double owed = real ? 0 : judgedFee;          // §M26: recorded, collected post-outage
+        double grand = total + fee;
         double balance = real ? economy.balance(player) : store.ledgerBalance(player);
-        if (real ? balance + 1e-9 < total : !BackupMarketMath.canDebit(balance, total)) {
+        if (real ? balance + 1e-9 < grand : !BackupMarketMath.canDebit(balance, grand)) {
             return Judgement.refuse("Not enough " + (real ? "money" : "backup credit") + ": " + qty + "× " + key + " costs "
-                    + fmt(total) + ", balance is " + fmt(balance) + " (short " + fmt(BackupMarketMath.shortfall(balance, total)) + ")."
+                    + fmt(total) + (fee > 0 ? " + " + fmt(fee) + " market tax to " + tax.factionName() : "")
+                    + (owed > 0 ? " (+ " + fmt(owed) + " market tax owed to " + tax.factionName()
+                            + ", collected when real money returns)" : "")
+                    + ", balance is " + fmt(balance) + " (short " + fmt(BackupMarketMath.shortfall(balance, grand)) + ")."
                     + (real ? "" : " Sell into the backup to earn credit."));
         }
-        return new Judgement(true, null, qty, unit, total, real);
+        return new Judgement(true, null, qty, unit, total, real,
+                fee, (fee > 0 || owed > 0) ? tax.factionName() : null, owed);
     }
 
     /**
@@ -587,29 +796,103 @@ public final class MarketService {
      * drops at the player's feet, as in the NPCs original).
      */
     public TradeOutcome executeBuy(UUID player, String playerName, String key, int wantQty, long day, long nowMillis) {
-        Judgement j = judgeBuy(player, key, wantQty);
+        return executeBuy(player, playerName, key, wantQty, day, nowMillis, null);
+    }
+
+    /**
+     * Execute a buy with its §M24 purchase tax. Money order is
+     * the conservation law: ONE withdrawal of price + fee (the
+     * buyer is charged exactly once, for exactly the judged
+     * grand total), then the fee leg into the faction treasury.
+     * If that leg fails — no collector wired, Factions gone
+     * mid-trade, treasury refused — the fee refunds to the
+     * buyer and the purchase stands at the bare price: the
+     * trade is never blocked after the money moved, and no
+     * coin is ever destroyed. Item delivery stays the caller's
+     * next step, as before.
+     */
+    public TradeOutcome executeBuy(UUID player, String playerName, String key, int wantQty, long day, long nowMillis,
+                                   PurchaseTax tax) {
+        if (realMoneyLeg()) collectOwedTax(player, playerName, day, nowMillis); // §M26: next real transaction settles outage tax debts first
+        Judgement j = judgeBuy(player, key, wantQty, tax);
         if (!j.ok()) return TradeOutcome.refuse(j.refusal());
         if (j.realMoney()) {
-            if (!economy.withdraw(player, j.total())) {
+            if (!economy.withdraw(player, j.grandTotal())) {
                 return TradeOutcome.refuse("The withdrawal failed — no money moved, no trade made.");
             }
-        } else if (!store.ledgerDebit(player, j.total())) {
+        } else if (!store.ledgerDebit(player, j.grandTotal())) {
             return TradeOutcome.refuse("Not enough backup credit (short "
-                    + fmt(BackupMarketMath.shortfall(store.ledgerBalance(player), j.total())) + "). Sell into the backup to earn credit.");
+                    + fmt(BackupMarketMath.shortfall(store.ledgerBalance(player), j.grandTotal())) + "). Sell into the backup to earn credit.");
         }
+        double collected = 0;
+        boolean refunded = false;
+        double owedRecorded = 0;
+        if (j.taxOwed() > 0 && tax != null) {
+            // §M26: backup-credit buy — the fee is a recorded debt
+            // against the buyer, not IOU coin into a treasury.
+            store.addTaxOwed(player, new SharedMarketStore.TaxOwed(tax.factionId().toString(),
+                    tax.factionName(), tax.governmentId(), j.taxOwed(), tax.percent(), day));
+            owedRecorded = j.taxOwed();
+        }
+        if (j.tax() > 0) {
+            boolean landed = taxCollector != null && taxCollector.collect(tax, j.tax());
+            if (landed) {
+                collected = j.tax();
+            } else {
+                // The fee leg failed: hand it straight back. The
+                // refund itself failing would strand the fee —
+                // log it loud; there is no third place for it to go.
+                boolean back = economy.deposit(player, j.tax());
+                refunded = back;
+                if (back) {
+                    logger.warning("ArgutusMarket: purchase tax of " + fmt(j.tax()) + " to "
+                            + j.taxFactionName() + " could not be collected - refunded to " + playerName
+                            + "; the purchase stands at the bare price.");
+                } else {
+                    logger.severe("ArgutusMarket: purchase tax of " + fmt(j.tax()) + " to "
+                            + j.taxFactionName() + " could neither collect nor refund to " + playerName
+                            + " - the fee is stranded in the withdrawal; operator action needed.");
+                }
+            }
+        }
+        // §M25: the price leg credits the reserve (the §M24 tax leg
+        // already went to its faction; it is not reserve money).
+        double reserveAfter = store.adjustReserve(j.realMoney(), j.total());
         store.shadowImport(key, j.qty());
         recordTrend(key, j.qty(), true);
         double balanceAfter = j.realMoney() ? economy.balance(player) : store.ledgerBalance(player);
         if (j.realMoney()) store.refreshKnownBalance(player, balanceAfter, nowMillis);
-        store.logTrade(new SharedMarketStore.TradeLogEntry(day, playerName, player.toString(), key, j.qty(), j.unitPrice(), -j.total(), balanceAfter));
+        store.logTrade(new SharedMarketStore.TradeLogEntry(day, playerName, player.toString(), key, j.qty(), j.unitPrice(),
+                -(j.total() + collected), balanceAfter, collected,
+                collected > 0 ? tax.factionId().toString() : null,
+                collected > 0 ? j.taxFactionName() : null));
         store.save();
-        emit(MarketEvent.TRADE_BUY, data(
+        Map<String, String> receipt = data(
                 "player", player.toString(), "name", playerName, "item", key,
                 "qty", String.valueOf(j.qty()), "unit", EventData.num(j.unitPrice()), "total", EventData.num(j.total()),
                 "real", j.realMoney() ? "1" : "0", "day", String.valueOf(day),
                 "shadow-after", EventData.num(store.shadowQty(key)),
-                "balance-after", EventData.num(balanceAfter)), nowMillis);
-        return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney());
+                "balance-after", EventData.num(balanceAfter),
+                "reserve-after", EventData.num(reserveAfter),
+                "reserve-leg", j.realMoney() ? "real" : "backup");
+        if (collected > 0) {
+            // §M24 additive receipt fields: old readers ignore
+            // them; balance-after already reflects price + fee.
+            receipt.put("tax", EventData.num(collected));
+            receipt.put("tax-faction", tax.factionId().toString());
+            receipt.put("tax-faction-name", j.taxFactionName());
+            receipt.put("tax-percent", EventData.num(tax.percent()));
+        }
+        if (owedRecorded > 0) {
+            // §M26 additive: tax judged, owed, not yet collected.
+            receipt.put("tax-owed", EventData.num(owedRecorded));
+            receipt.put("tax-faction", tax.factionId().toString());
+            receipt.put("tax-faction-name", j.taxFactionName());
+            receipt.put("tax-percent", EventData.num(tax.percent()));
+        }
+        emit(MarketEvent.TRADE_BUY, receipt, nowMillis);
+        return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney(),
+                collected, (collected > 0 || owedRecorded > 0) ? j.taxFactionName() : null, refunded, owedRecorded);
     }
 
     public Judgement judgeSell(UUID player, String key, int wantQty, int heldQty, long day) {
@@ -622,7 +905,8 @@ public final class MarketService {
         double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
         qty = BackupMarketMath.sellQtyUnderCap(qty, unit, dailySellCapHeadroom(player, day));
         if (qty <= 0) return Judgement.refuse("Daily sell cap reached (" + fmt(settings.dailySellCap()) + " credit/day). Try again tomorrow.");
-        return new Judgement(true, null, qty, unit, qty * unit, realMoneyLeg());
+        double total = sellSettlementTotal(key, qty, quote); // §M23: cap slicing above is unchanged; the settled total walks the curve
+        return new Judgement(true, null, qty, total / qty, total, realMoneyLeg());
     }
 
     /**
@@ -650,7 +934,8 @@ public final class MarketService {
         if (avg <= 0) return Judgement.refuse("Those are too damaged to sell — the market pays nothing for them.");
         int capped = BackupMarketMath.sellQtyUnderCap(qty, avg, dailySellCapHeadroom(player, day));
         if (capped <= 0) return Judgement.refuse("Daily sell cap reached (" + fmt(settings.dailySellCap()) + " credit/day). Try again tomorrow.");
-        return new Judgement(true, null, capped, avg, capped * avg, realMoneyLeg());
+        double ratio = sellCurveRatio(key, capped, quote); // §M23: durability proportions kept, quantity impact priced in
+        return new Judgement(true, null, capped, avg * ratio, capped * avg * ratio, realMoneyLeg());
     }
 
     /**
@@ -665,7 +950,7 @@ public final class MarketService {
         Double quote = bookQuote(key);
         if (quote == null) return TradeOutcome.refuse(key + " is not traded here.");
         if (qty <= 0 || total < 0) return TradeOutcome.refuse("Nothing to sell.");
-        double credit = total;
+        double credit = total * sellCurveRatio(key, qty, quote); // §M23: the one scaling point every priced/flat sell settles through
         double unit = qty > 0 ? credit / qty : 0;
         boolean real = realMoneyLeg();
         if (real) {
@@ -676,6 +961,8 @@ public final class MarketService {
             store.ledgerCredit(player, credit);
         }
         if (!real) store.addSoldToday(player, day, credit); // §M22: only backup-credit earnings feed the daily cap counter
+        if (real) collectOwedTax(player, playerName, day, nowMillis); // §M26: a real sell is a next real transaction
+        double reserveAfter = store.adjustReserve(real, -credit); // §M25: the sell payment debits the reserve
         store.shadowExport(key, qty);
         recordTrend(key, qty, false);
         double balanceAfter = real ? economy.balance(player) : store.ledgerBalance(player);
@@ -688,6 +975,8 @@ public final class MarketService {
                 "real", real ? "1" : "0", "day", String.valueOf(day),
                 "shadow-after", EventData.num(store.shadowQty(key)),
                 "balance-after", EventData.num(balanceAfter),
+                "reserve-after", EventData.num(reserveAfter),
+                "reserve-leg", real ? "real" : "backup",
                 "sold-day", String.valueOf(day), "sold-today-after", EventData.num(store.soldToday(player, day))), nowMillis);
         return new TradeOutcome(true, null, qty, unit, credit, balanceAfter, real);
     }
@@ -697,7 +986,10 @@ public final class MarketService {
      * {@code qty} units at the book's flat sell unit — the
      * priced core (§M20) with the total derived from the
      * quote, so flat and valued sells share one money path,
-     * one trade log shape, one event shape.
+     * one trade log shape, one event shape. The flat total
+     * handed to the core is pre-impact: the core's §M23 curve
+     * ratio scales it to the integrated settlement, so this
+     * path and the valued path settle identically per unit.
      */
     public TradeOutcome executeSellMoney(UUID player, String playerName, String key, int qty, long day, long nowMillis) {
         String gate = tradingRefusal();
@@ -798,7 +1090,16 @@ public final class MarketService {
      * deposit stays unsettled and retries on the next sweep.
      */
     public int settleSweep(long day, long nowMillis, Function<UUID, String> names) {
-        if (state != State.MIRRORING || !store.outageActive()) return 0;
+        if (state != State.MIRRORING) return 0;
+        if (!store.outageActive()) {
+            // §M26: ledger settled but tax debts may remain (partial
+            // collection) — keep collecting on the sweep cadence.
+            for (UUID id : store.playersWithTaxOwed()) {
+                String name = names == null ? null : names.apply(id);
+                collectOwedTax(id, name == null ? id.toString() : name, day, nowMillis);
+            }
+            return 0;
+        }
         int settled = 0;
         for (UUID id : store.unsettledBalances().keySet()) {
             store.refreshShard(id);
@@ -818,6 +1119,14 @@ public final class MarketService {
                     "period", String.valueOf(store.outagePeriod()),
                     "balance-after", EventData.num(store.knownBalance(id))), nowMillis);
             settled++;
+        }
+        // §M26: real money is back — outage purchase-tax debts
+        // collect from real balances now (settlement deposits
+        // above may be exactly what covers them), including
+        // debtors whose ledger was already settled/zero.
+        for (UUID id : store.playersWithTaxOwed()) {
+            String name = names == null ? null : names.apply(id);
+            collectOwedTax(id, name == null ? id.toString() : name, day, nowMillis);
         }
         if (settled > 0) {
             store.endOutageIfSettled();
@@ -1021,8 +1330,8 @@ public final class MarketService {
         if (points <= 0) return Judgement.refuse("Amount must be positive.");
         if (points > settings.maxQty()) return Judgement.refuse("At most " + settings.maxQty() + " XP per trade.");
         if (store.shadowQty(XP_KEY) < points) return Judgement.refuse("The book holds only " + (long) Math.floor(store.shadowQty(XP_KEY)) + " XP right now.");
-        double unit = BackupMarketMath.playerBuyUnit(quote, economy.buyScale());
-        double total = points * unit;
+        double total = buySettlementTotal(XP_KEY, points, quote); // §M23
+        double unit = total / points;
         boolean real = realMoneyLeg();
         double balance = real ? economy.balance(player) : store.ledgerBalance(player);
         if (balance + 1e-9 < total) {
@@ -1040,6 +1349,7 @@ public final class MarketService {
         } else if (!store.ledgerDebit(player, j.total())) {
             return TradeOutcome.refuse("Not enough backup credit.");
         }
+        double reserveAfter = store.adjustReserve(j.realMoney(), j.total()); // §M25
         store.shadowImport(XP_KEY, j.qty());
         recordTrend(XP_KEY, j.qty(), true);
         double balanceAfter = j.realMoney() ? economy.balance(player) : store.ledgerBalance(player);
@@ -1051,7 +1361,9 @@ public final class MarketService {
                 "qty", String.valueOf(j.qty()), "unit", EventData.num(j.unitPrice()), "total", EventData.num(j.total()),
                 "real", j.realMoney() ? "1" : "0", "day", String.valueOf(day),
                 "shadow-after", EventData.num(store.shadowQty(XP_KEY)),
-                "balance-after", EventData.num(balanceAfter)), nowMillis);
+                "balance-after", EventData.num(balanceAfter),
+                "reserve-after", EventData.num(reserveAfter),
+                "reserve-leg", j.realMoney() ? "real" : "backup"), nowMillis);
         return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney());
     }
 
@@ -1064,8 +1376,8 @@ public final class MarketService {
         if (points <= 0) return Judgement.refuse("Amount must be positive.");
         if (points > settings.maxQty()) return Judgement.refuse("At most " + settings.maxQty() + " XP per trade.");
         if (playerXpPoints < points) return Judgement.refuse("You hold " + playerXpPoints + " XP — not enough to sell " + points + ".");
-        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
-        double credit = points * unit;
+        double credit = sellSettlementTotal(XP_KEY, points, quote); // §M23
+        double unit = credit / points;
         double headroom = dailySellCapHeadroom(player, day);
         if (credit > headroom + 1e-9) return Judgement.refuse("That sale would pass the daily sell cap (" + fmt(settings.dailySellCap()) + " credit/day) — XP sales are all-or-nothing.");
         return new Judgement(true, null, points, unit, credit, realMoneyLeg());
@@ -1077,8 +1389,8 @@ public final class MarketService {
         if (gate != null) return TradeOutcome.refuse(gate);
         Double quote = xpQuote();
         if (quote == null) return TradeOutcome.refuse("Experience is not priced in the book right now.");
-        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
-        double credit = points * unit;
+        double credit = sellSettlementTotal(XP_KEY, points, quote); // §M23
+        double unit = points > 0 ? credit / points : BackupMarketMath.playerSellUnit(quote, economy.sellScale());
         boolean real = realMoneyLeg();
         if (real) {
             if (!economy.deposit(player, credit)) return TradeOutcome.refuse("The payment failed — sale cancelled, XP returned.");
@@ -1086,6 +1398,7 @@ public final class MarketService {
             store.ledgerCredit(player, credit);
         }
         if (!real) store.addSoldToday(player, day, credit); // §M22: only backup-credit earnings feed the daily cap counter
+        double reserveAfter = store.adjustReserve(real, -credit); // §M25
         store.shadowExport(XP_KEY, points);
         recordTrend(XP_KEY, points, false);
         double balanceAfter = real ? economy.balance(player) : store.ledgerBalance(player);
@@ -1098,6 +1411,8 @@ public final class MarketService {
                 "real", real ? "1" : "0", "day", String.valueOf(day),
                 "shadow-after", EventData.num(store.shadowQty(XP_KEY)),
                 "balance-after", EventData.num(balanceAfter),
+                "reserve-after", EventData.num(reserveAfter),
+                "reserve-leg", real ? "real" : "backup",
                 "sold-day", String.valueOf(day), "sold-today-after", EventData.num(store.soldToday(player, day))), nowMillis);
         return new TradeOutcome(true, null, points, unit, credit, balanceAfter, real);
     }
@@ -1205,8 +1520,8 @@ public final class MarketService {
         if (store.shadowQty(key) < levels) {
             return Judgement.refuse("The book holds only " + (long) Math.floor(store.shadowQty(key)) + " levels of " + key + " right now.");
         }
-        double unit = BackupMarketMath.playerBuyUnit(quote, economy.buyScale());
-        double total = levels * unit;
+        double total = buySettlementTotal(key, levels, quote); // §M23
+        double unit = total / levels;
         boolean real = realMoneyLeg();
         double balance = real ? economy.balance(player) : store.ledgerBalance(player);
         if (real ? balance + 1e-9 < total : !BackupMarketMath.canDebit(balance, total)) {
@@ -1228,6 +1543,7 @@ public final class MarketService {
             return TradeOutcome.refuse("Not enough backup credit (short "
                     + fmt(BackupMarketMath.shortfall(store.ledgerBalance(player), j.total())) + "). Sell into the backup to earn credit.");
         }
+        double reserveAfter = store.adjustReserve(j.realMoney(), j.total()); // §M25
         store.shadowImport(key, j.qty());
         recordTrend(key, j.qty(), true);
         double balanceAfter = j.realMoney() ? economy.balance(player) : store.ledgerBalance(player);
@@ -1239,7 +1555,9 @@ public final class MarketService {
                 "qty", String.valueOf(j.qty()), "unit", EventData.num(j.unitPrice()), "total", EventData.num(j.total()),
                 "real", j.realMoney() ? "1" : "0", "day", String.valueOf(day),
                 "shadow-after", EventData.num(store.shadowQty(key)),
-                "balance-after", EventData.num(balanceAfter)), nowMillis);
+                "balance-after", EventData.num(balanceAfter),
+                "reserve-after", EventData.num(reserveAfter),
+                "reserve-leg", j.realMoney() ? "real" : "backup"), nowMillis);
         return new TradeOutcome(true, null, j.qty(), j.unitPrice(), j.total(), balanceAfter, j.realMoney());
     }
 
@@ -1259,7 +1577,8 @@ public final class MarketService {
         double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
         qty = BackupMarketMath.sellQtyUnderCap(qty, unit, dailySellCapHeadroom(player, day));
         if (qty <= 0) return Judgement.refuse("Daily sell cap reached (" + fmt(settings.dailySellCap()) + " credit/day). Try again tomorrow.");
-        return new Judgement(true, null, qty, unit, qty * unit, realMoneyLeg());
+        double total = sellSettlementTotal(key, qty, quote); // §M23: cap slicing above is unchanged; the settled total walks the curve
+        return new Judgement(true, null, qty, total / qty, total, realMoneyLeg());
     }
 
     /** Execute an enchant sell's money + book side for exactly {@code levels} — the caller strips the levels first and restores them on refusal (the items order). */
@@ -1268,8 +1587,8 @@ public final class MarketService {
         if (gate != null) return TradeOutcome.refuse(gate);
         Double quote = bookQuote(key);
         if (quote == null) return TradeOutcome.refuse(key + " is not traded here.");
-        double unit = BackupMarketMath.playerSellUnit(quote, economy.sellScale());
-        double credit = levels * unit;
+        double credit = sellSettlementTotal(key, levels, quote); // §M23
+        double unit = levels > 0 ? credit / levels : BackupMarketMath.playerSellUnit(quote, economy.sellScale());
         boolean real = realMoneyLeg();
         if (real) {
             if (!economy.deposit(player, credit)) {
@@ -1279,6 +1598,7 @@ public final class MarketService {
             store.ledgerCredit(player, credit);
         }
         if (!real) store.addSoldToday(player, day, credit); // §M22: only backup-credit earnings feed the daily cap counter
+        double reserveAfter = store.adjustReserve(real, -credit); // §M25
         store.shadowExport(key, levels);
         recordTrend(key, levels, false);
         double balanceAfter = real ? economy.balance(player) : store.ledgerBalance(player);
@@ -1291,6 +1611,8 @@ public final class MarketService {
                 "real", real ? "1" : "0", "day", String.valueOf(day),
                 "shadow-after", EventData.num(store.shadowQty(key)),
                 "balance-after", EventData.num(balanceAfter),
+                "reserve-after", EventData.num(reserveAfter),
+                "reserve-leg", real ? "real" : "backup",
                 "sold-day", String.valueOf(day), "sold-today-after", EventData.num(store.soldToday(player, day))), nowMillis);
         return new TradeOutcome(true, null, levels, unit, credit, balanceAfter, real);
     }

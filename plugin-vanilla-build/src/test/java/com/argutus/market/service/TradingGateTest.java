@@ -3,6 +3,7 @@ package com.argutus.market.service;
 import com.argutus.market.economy.EconomyPort;
 import com.argutus.market.event.EventLogPort;
 import com.argutus.market.event.MarketEvent;
+import com.argutus.market.logic.PriceMath;
 import com.argutus.market.store.SharedMarketStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -185,7 +186,8 @@ class TradingGateTest {
         port.balances.put(a, 100.0);
         var sell = s.executeSellMoney(a, "A", MODDED, 10, 100, T0 + 1);
         assertTrue(sell.ok());                                    // the modded real-money trade of 0.1.0, unchanged
-        assertEquals(120.0, port.balance(a), EPS);                // 100 held + 10 × 2.0 of modded sales
+        // §M23 (0.4.3): the sale settles for the curve integral (≈19.52), not 10 × 2.0 flat.
+        assertEquals(100.0 + PriceMath.integratedTotal(2.0, 100, 100, 110, 0.5), port.balance(a), EPS);
         var pay = s.transfer(a, "A", b, "B", 5.0, 100, T0 + 2);
         assertTrue(pay.ok());
         assertEquals(5.0, port.balance(b), EPS);

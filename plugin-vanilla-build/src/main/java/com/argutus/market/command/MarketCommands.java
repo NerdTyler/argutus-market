@@ -184,6 +184,9 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
         // instance's snapshot day, not a stale in-memory view (0.1.2).
         service.store().reloadBookIfChanged();
         var latest = service.store().latest();
+        p.sendMessage("§7Reserve fund: §f" + String.format(java.util.Locale.ROOT, "%.2f", service.reserveBalance(true))
+                + " real / " + String.format(java.util.Locale.ROOT, "%.2f", service.reserveBalance(false))
+                + " backup §7(buys credit it, sells debit it; negative = net issued)");
         p.sendMessage("§7Book: §f" + service.store().tradeableKeys().size() + " items"
                 + (latest == null ? "" : ", snapshot day " + latest.day()));
         if (service.store().outageActive()) {
@@ -328,6 +331,8 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
         p.sendMessage("§6" + key + "§e — book stock §f" + (long) Math.floor(service.store().shadowQty(key))
                 + "§e, buy §f" + fmt(service.buyUnit(key))
                 + "§e, sell §f" + fmt(service.sellUnit(key)) + "§e (shadow price, moves as the book trades).");
+        String taxNotice = plugin.purchaseTaxNotice(p); // §M24: quotes here must not hide the fee
+        if (taxNotice != null) p.sendMessage("§7" + taxNotice);
     }
 
     private void buy(Player p, String[] args, String label) {
@@ -343,22 +348,32 @@ public final class MarketCommands implements CommandExecutor, TabCompleter {
                 : parseQty(args[2]);
         if (want <= 0) { p.sendMessage("§cQuantity must be a positive number."); return; }
         if (VariantItems.create(key, 1) == null) { p.sendMessage("§c" + key + " cannot be held as an item."); return; }
-        var j = service.judgeBuy(p.getUniqueId(), key, want);
+        var tax = plugin.purchaseTaxAt(p); // §M24: fee to the claim owner where the buyer stands
+        var j = service.judgeBuy(p.getUniqueId(), key, want, tax);
         if (!j.ok()) { p.sendMessage("§c" + j.refusal()); pending.remove(p.getUniqueId()); return; }
         if (!confirmArmed(p, "buy", key, j.qty())) {
-            p.sendMessage("§eBuy " + j.qty() + "× " + key + " for " + fmt(j.total()) + (j.realMoney() ? "" : " backup credit")
+            p.sendMessage("§eBuy " + j.qty() + "× " + key + " for " + fmt(j.total())
+                    + (j.tax() > 0 ? " + " + fmt(j.tax()) + " market tax to " + j.taxFactionName() : "")
+                    + (j.taxOwed() > 0 ? " (+ " + fmt(j.taxOwed()) + " market tax owed to " + j.taxFactionName()
+                            + ", collected when real money returns)" : "")
+                    + (j.realMoney() ? "" : " backup credit")
                     + "? Run /" + label + " buy " + args[1] + " " + args[2] + " again to confirm.");
             return;
         }
         pending.remove(p.getUniqueId());
-        var out = service.executeBuy(p.getUniqueId(), p.getName(), key, want, plugin.dayIndex(), System.currentTimeMillis());
+        var out = service.executeBuy(p.getUniqueId(), p.getName(), key, want, plugin.dayIndex(), System.currentTimeMillis(), tax);
         if (!out.ok()) { p.sendMessage("§c" + out.refusal()); return; }
         ItemStack delivery = VariantItems.create(key, out.qty());
         if (delivery != null) {
             var leftover = p.getInventory().addItem(delivery);
             leftover.values().forEach(it -> p.getWorld().dropItemNaturally(p.getLocation(), it));
         }
-        p.sendMessage("§aBought " + out.qty() + "× " + key + " for " + fmt(out.total()) + (out.realMoney() ? ". Balance: " : " backup credit. Balance: ")
+        p.sendMessage("§aBought " + out.qty() + "× " + key + " for " + fmt(out.total())
+                + (out.tax() > 0 ? " + " + fmt(out.tax()) + " market tax to " + out.taxFactionName() : "")
+                + (out.taxOwed() > 0 ? " (+ " + fmt(out.taxOwed()) + " market tax owed to " + out.taxFactionName()
+                        + ", collected when real money returns)" : "")
+                + (out.taxRefunded() ? " (market tax could not be collected — refunded)" : "")
+                + (out.realMoney() ? ". Balance: " : " backup credit. Balance: ")
                 + fmt(out.balanceAfter()) + ".");
     }
 

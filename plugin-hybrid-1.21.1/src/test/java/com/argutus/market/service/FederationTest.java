@@ -5,6 +5,7 @@ import com.argutus.market.event.nostr.NostrEvents;
 import com.argutus.market.event.nostr.NostrTransport;
 import com.argutus.market.event.nostr.Schnorr;
 import com.argutus.market.event.MarketEvent;
+import com.argutus.market.logic.PriceMath;
 import com.argutus.market.logic.BehaviorMonitor;
 import com.argutus.market.logic.TrendMath;
 import com.argutus.market.store.SharedMarketStore;
@@ -217,7 +218,9 @@ class FederationTest {
         port.balances.put(a, 100.0);
         var buy = s.executeXpBuy(a, "A", 100, 100, T0 + 1);
         assertTrue(buy.ok());
-        assertEquals(95.0, port.balance(a), EPS); // 100 × 0.05
+        // §M23 (0.4.3): buying all 100 seed points drains the XP book, so the buy
+        // settles for the curve integral ∫₀¹⁰⁰ (= 10.0), not 100 × 0.05 flat.
+        assertEquals(90.0, port.balance(a), EPS);
         var sell = s.executeXpSellMoney(a, "A", 50, 100, T0 + 2);
         assertTrue(sell.ok());
         var pay = s.transfer(a, "A", b, "B", 10, 100, T0 + 3);

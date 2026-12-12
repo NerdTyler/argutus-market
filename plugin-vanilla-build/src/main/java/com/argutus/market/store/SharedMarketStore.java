@@ -62,9 +62,31 @@ public final class SharedMarketStore {
     /** One day's whole market table. */
     public record Snapshot(long day, Map<String, PricePoint> entries) {}
 
-    /** One player trade, as written to the persisted trade log. */
+    /**
+     * One player trade, as written to the persisted trade log.
+     * {@code tax} (§M24) is the faction purchase fee collected
+     * on top of the price — {@code delta} already includes it,
+     * so the log still reconciles against balance movement.
+     */
     public record TradeLogEntry(long day, String player, String playerId, String item,
-                                int qty, double unitPrice, double delta, double balanceAfter) {}
+                                int qty, double unitPrice, double delta, double balanceAfter,
+                                double tax, String taxFactionId, String taxFactionName) {
+        public TradeLogEntry(long day, String player, String playerId, String item,
+                             int qty, double unitPrice, double delta, double balanceAfter) {
+            this(day, player, playerId, item, qty, unitPrice, delta, balanceAfter, 0, null, null);
+        }
+    }
+
+    /**
+     * §M26 (0.4.6): purchase tax owed from a backup-credit buy —
+     * judged at the uniform rate during an outage, recorded
+     * against the buyer, collected from their REAL balance when
+     * real money returns (settlement / next real transaction)
+     * and paid to the collector faction. Never minted from IOU
+     * credit, never burned: it sits here until it lands.
+     */
+    public record TaxOwed(String factionId, String factionName, String governmentId,
+                          double amount, double percent, long day) {}
 
     /** The trade log is evidence, not an archive: the newest entries are kept. */
     public static final int TRADE_LOG_KEEP = 500;
@@ -85,6 +107,7 @@ public final class SharedMarketStore {
         double soldToday;
         double live;                    // §M7 promoted live balance
         boolean liveAccount;
+        final List<TaxOwed> taxOwed = new ArrayList<>(); // §M26 outage purchase-tax debts
         long updated;                   // epoch millis of the last write — latest wins
 
         Map<String, Object> toMap() {
@@ -99,6 +122,18 @@ public final class SharedMarketStore {
             m.put("sold-today", soldToday);
             m.put("live", live);
             m.put("live-account", liveAccount);
+            List<Object> owed = new ArrayList<>();
+            for (TaxOwed t : taxOwed) {
+                Map<String, Object> tm = new LinkedHashMap<>();
+                tm.put("faction", t.factionId());
+                tm.put("faction-name", t.factionName());
+                tm.put("government", t.governmentId());
+                tm.put("amount", t.amount());
+                tm.put("percent", t.percent());
+                tm.put("day", t.day());
+                owed.add(tm);
+            }
+            m.put("tax-owed", owed);
             m.put("updated", updated);
             return m;
         }
@@ -116,6 +151,18 @@ public final class SharedMarketStore {
             s.soldToday = dnum(m.get("sold-today"));
             s.live = dnum(m.get("live"));
             s.liveAccount = Boolean.TRUE.equals(m.get("live-account"));
+            if (m.get("tax-owed") instanceof List<?> l) {
+                for (Object o : l) {
+                    if (o instanceof Map<?, ?> tm && tm.get("faction") instanceof String fid) {
+                        double amt = dnum(tm.get("amount"));
+                        if (amt > 0) s.taxOwed.add(new TaxOwed(fid,
+                                tm.get("faction-name") instanceof String fn ? fn : fid,
+                                tm.get("government") instanceof String g ? g : null,
+                                amt, dnum(tm.get("percent")),
+                                tm.get("day") instanceof Number dn ? dn.longValue() : -1));
+                    }
+                }
+            }
             s.updated = m.get("updated") instanceof Number n ? n.longValue() : 0;
             return s;
         }
@@ -139,6 +186,24 @@ public final class SharedMarketStore {
     private long bookMtime = -1;
     /** §M20 (0.4.0): admin-banned keys (items and enchant: keys) — Divinity's /banitem + /banenchant ALLOWED toggle. A banned key does not trade. */
     private final Set<String> bannedKeys = new LinkedHashSet<>();
+    /**
+     * §M25 (0.4.5) the market-maker RESERVE — no burned money
+     * (Tyler 2026-12-11). The system shop's buy sink and sell mint
+     * are a deliberate pair; the reserve names their counterparty:
+     * every buy's price leg CREDITS the reserve, every sell's
+     * payment DEBITS it, so player money + reserve is conserved
+     * exactly and no coin disappears or appears unnamed. Two
+     * signed balances, one per money leg (real / backup credit —
+     * IOU credit never mixes with real coin). FLOOR: none. The
+     * reserve starts at 0 and may go negative; a negative reserve
+     * is exactly the net coin the market maker has issued
+     * (sell-first is legitimate — a zero floor would block the
+     * first sell ever or retune settlement, both refused). Prices,
+     * curve, shadow and settlement math are untouched: the reserve
+     * is accounting, not a gate.
+     */
+    private double reserveReal;
+    private double reserveBackup;
     /** §M21 (0.4.1): the scanned basis — book entries the modded-item registry scan seeded (registry key → seed price). A book fact, persisted like the imported basis; the scan adds, nothing here ever overwrites. */
     private final Map<String, Double> scannedBasis = new LinkedHashMap<>();
     // per-player shards (cache; disk is the shared truth)
@@ -226,6 +291,34 @@ public final class SharedMarketStore {
         Double override = priceOverrides.get(itemKey);
         double anchor = override != null ? override : p.price();
         return PriceMath.mimicPrice(anchor, p.quantity(), qty, p.elasticity());
+    }
+
+    /** The anchored curve one key trades on: anchor price, anchor quantity, elasticity, and the CURRENT shadow quantity. */
+    public record Curve(double anchorPrice, double anchorQty, double elasticity, double shadowQty) {}
+
+    /**
+     * The curve parameters {@link #mimicPrice} evaluates for one
+     * key — the identical anchor selection (an admin override
+     * re-anchors the snapshot entry; modded keys ride their
+     * reference basis at the reference seed/elasticity) — exposed
+     * so settlement can integrate the very curve a quote came
+     * from (§M23, 0.4.3). Null exactly when mimicPrice is null.
+     */
+    public synchronized Curve curve(String itemKey) {
+        if (ItemKeys.isModdedKey(itemKey)) {
+            Double basis = referenceBasis(itemKey);
+            if (basis == null) return null;
+            return new Curve(basis, REFERENCE_SEED_QTY, REFERENCE_ELASTICITY,
+                    referenceShadow.getOrDefault(itemKey, REFERENCE_SEED_QTY));
+        }
+        Snapshot s = latest();
+        if (s == null) return null;
+        PricePoint p = s.entries().get(itemKey);
+        if (p == null) return null;
+        ensureShadowSeeded();
+        Double override = priceOverrides.get(itemKey);
+        double anchor = override != null ? override : p.price();
+        return new Curve(anchor, p.quantity(), p.elasticity(), shadow.getOrDefault(itemKey, p.quantity()));
     }
 
     /** Shadow stock on hand for one item key (0 when unknown) — buys are bounded by it. Modded keys read the reference shadow (seeded until traded). */
@@ -485,6 +578,45 @@ public final class SharedMarketStore {
         return true;
     }
 
+    // ------------------------------------------------------------ player shards: §M26 tax owed
+
+    /** Record (merging same-collector debts) purchase tax owed from a backup-credit buy. */
+    public void addTaxOwed(UUID player, TaxOwed owed) {
+        if (owed == null || owed.amount() <= 0) return;
+        PlayerShard s = shard(player);
+        for (int i = 0; i < s.taxOwed.size(); i++) {
+            TaxOwed t = s.taxOwed.get(i);
+            if (t.factionId().equals(owed.factionId())) {
+                s.taxOwed.set(i, new TaxOwed(t.factionId(), owed.factionName(), owed.governmentId(),
+                        Math.round((t.amount() + owed.amount()) * 100.0) / 100.0, owed.percent(), owed.day()));
+                saveShard(player, s);
+                return;
+            }
+        }
+        s.taxOwed.add(owed);
+        saveShard(player, s);
+    }
+
+    /** Outstanding §M26 tax debts for a player (copy). */
+    public List<TaxOwed> taxOwed(UUID player) {
+        return List.copyOf(shard(player).taxOwed);
+    }
+
+    /** Replace a player's tax debts with the remainder after a collection pass (empty = cleared). */
+    public void setTaxOwed(UUID player, List<TaxOwed> remaining) {
+        PlayerShard s = shard(player);
+        s.taxOwed.clear();
+        if (remaining != null) remaining.stream().filter(t -> t.amount() > 0).forEach(s.taxOwed::add);
+        saveShard(player, s);
+    }
+
+    /** Every player with outstanding tax owed (the settlement sweep's second work list). */
+    public List<UUID> playersWithTaxOwed() {
+        List<UUID> out = new ArrayList<>();
+        for (UUID id : allPlayerIds()) if (!shard(id).taxOwed.isEmpty()) out.add(id);
+        return out;
+    }
+
     /** Sell-credit already used by a player on a day (a new day reads as 0). */
     public double soldToday(UUID player, long day) {
         PlayerShard s = shard(player);
@@ -705,6 +837,22 @@ public final class SharedMarketStore {
         return hasBalanceBook() || outageActive;
     }
 
+    // ------------------------------------------------------------ §M25 reserve fund
+
+    /** The reserve balance for a money leg (real = every state but OUTAGE; backup = OUTAGE ledger credit). Signed; negative = net issued. */
+    public synchronized double reserveBalance(boolean real) { return real ? reserveReal : reserveBackup; }
+
+    /** Move the reserve by a signed delta (buy price leg +, sell payment -); returns the new balance. Caller saves the book. */
+    public synchronized double adjustReserve(boolean real, double delta) {
+        if (real) reserveReal += delta; else reserveBackup += delta;
+        return reserveBalance(real);
+    }
+
+    /** Rebuild application (§M9): set a leg's reserve to its recorded after-value. */
+    public synchronized void applyReserve(boolean real, double value) {
+        if (real) reserveReal = value; else reserveBackup = value;
+    }
+
     // ------------------------------------------------------------ federation (§M11): the seed marker
 
     private boolean bookSeeded;
@@ -857,6 +1005,11 @@ public final class SharedMarketStore {
             em.put("unit", e.unitPrice());
             em.put("delta", e.delta());
             em.put("balance", e.balanceAfter());
+            if (e.tax() > 0) {
+                em.put("tax", e.tax());
+                em.put("tax-faction", e.taxFactionId());
+                em.put("tax-faction-name", e.taxFactionName());
+            }
             log.add(em);
         }
         m.put("trade-log", log);
@@ -872,6 +1025,8 @@ public final class SharedMarketStore {
         m.put("outage-since", outageSinceMillis);
         m.put("promoted", promoted);
         m.put("promoted-stamp", promotedStamp);
+        m.put("reserve-real", reserveReal);
+        m.put("reserve-backup", reserveBackup);
         return m;
     }
 
@@ -892,6 +1047,8 @@ public final class SharedMarketStore {
         outageSinceMillis = 0;
         promoted = false;
         promotedStamp = 0;
+        reserveReal = 0;
+        reserveBackup = 0;
         if (m == null) return;
         if (m.get("snapshots") instanceof List<?> list) {
             for (Object o : list) {
@@ -924,7 +1081,10 @@ public final class SharedMarketStore {
                         String.valueOf(em.get("player-id")),
                         String.valueOf(em.get("item")),
                         em.get("qty") instanceof Number n ? n.intValue() : 0,
-                        dnum(em.get("unit")), dnum(em.get("delta")), dnum(em.get("balance"))));
+                        dnum(em.get("unit")), dnum(em.get("delta")), dnum(em.get("balance")),
+                        dnum(em.get("tax")),
+                        em.get("tax-faction") instanceof String s ? s : null,
+                        em.get("tax-faction-name") instanceof String s ? s : null));
             }
             while (tradeLog.size() > TRADE_LOG_KEEP) tradeLog.remove(0);
         }
@@ -952,6 +1112,8 @@ public final class SharedMarketStore {
         outageSinceMillis = m.get("outage-since") instanceof Number n ? n.longValue() : 0;
         promoted = Boolean.TRUE.equals(m.get("promoted"));
         promotedStamp = m.get("promoted-stamp") instanceof Number n ? n.longValue() : 0;
+        reserveReal = dnum(m.get("reserve-real"));
+        reserveBackup = dnum(m.get("reserve-backup"));
     }
 
     private static double dnum(Object v) { return v instanceof Number n ? n.doubleValue() : 0; }

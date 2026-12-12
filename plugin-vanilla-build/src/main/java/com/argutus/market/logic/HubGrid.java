@@ -62,7 +62,22 @@ public final class HubGrid {
      * sellall|enchall; {@code detail} carries the hand signature
      * or manifest for the aggregate actions.
      */
-    public record Arm(String action, String key, int qty, double total, boolean realMoney, String detail, long expiresAtMillis) {}
+    /**
+     * {@code tax}/{@code taxFactionName} (§M24): the faction
+     * purchase fee judged on top of {@code total} for a buy arm,
+     * so the confirm tile quotes the grand total honestly.
+     * Execution re-judges at the buyer's location then.
+     */
+    public record Arm(String action, String key, int qty, double total, boolean realMoney, String detail, long expiresAtMillis,
+                      double tax, String taxFactionName, double taxOwed) {
+        public Arm(String action, String key, int qty, double total, boolean realMoney, String detail, long expiresAtMillis,
+                   double tax, String taxFactionName) {
+            this(action, key, qty, total, realMoney, detail, expiresAtMillis, tax, taxFactionName, 0);
+        }
+        public Arm(String action, String key, int qty, double total, boolean realMoney, String detail, long expiresAtMillis) {
+            this(action, key, qty, total, realMoney, detail, expiresAtMillis, 0, null, 0);
+        }
+    }
 
     public enum TradeKind { BUY, SELL, XP_BUY, XP_SELL, ENCH_BUY, ENCH_SELL }
 
@@ -377,12 +392,22 @@ public final class HubGrid {
         boolean buy = arm.action().equals(buyAction);
         boolean sell = arm.action().equals(sellAction);
         if (!buy && !sell) return null;
+        java.util.List<String> lore = new java.util.ArrayList<>();
+        lore.add("§7Total §f" + fmt(arm.total()) + (arm.realMoney() ? "" : " §7in backup credit"));
+        if (buy && arm.tax() > 0) {
+            lore.add("§7+ §f" + fmt(arm.tax()) + " §7market tax to §f" + arm.taxFactionName()
+                    + " §7= §f" + fmt(arm.total() + arm.tax()));
+        }
+        if (buy && arm.taxOwed() > 0) {
+            lore.add("§7+ §f" + fmt(arm.taxOwed()) + " §7market tax owed to §f" + arm.taxFactionName());
+            lore.add("§7(collected from your real balance when real money returns)");
+        }
+        lore.add("§7Second step — this executes the trade at the live book.");
+        lore.add("§7Pick another quantity to change your mind.");
+        lore.add(id("confirm"));
         return new Tile(31, buy ? "EMERALD_BLOCK" : "REDSTONE_BLOCK",
                 (buy ? buyName : sellName).apply(arm.qty()),
-                List.of("§7Total §f" + fmt(arm.total()) + (arm.realMoney() ? "" : " §7in backup credit"),
-                        "§7Second step — this executes the trade at the live book.",
-                        "§7Pick another quantity to change your mind.",
-                        id("confirm")));
+                List.copyOf(lore));
     }
 
     /** Money formatting, the market's one shape (two decimals under 1000, whole above). */

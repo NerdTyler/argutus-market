@@ -3,6 +3,7 @@ package com.argutus.market.service;
 import com.argutus.market.economy.EconomyPort;
 import com.argutus.market.event.EventLogPort;
 import com.argutus.market.event.MarketEvent;
+import com.argutus.market.logic.PriceMath;
 import com.argutus.market.store.SharedMarketStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -171,7 +172,9 @@ class DailySellCapScopeTest {
         var j = s.judgeEnchantSell(a, SHARP, 20, 20, 100); // 20 × ~50 = ~1,000 — past the cap on its face
         assertTrue(j.ok());
         assertEquals(20, j.qty()); // NOT sliced to the cap
-        assertEquals(20 * unit, j.total(), EPS);
+        assertEquals(50.0, unit, EPS); // the marginal quote is unchanged…
+        // …but §M23 (0.4.3) settles the 20 levels for the curve integral ∫₁₀₀¹²⁰, not 20 × unit flat.
+        assertEquals(PriceMath.integratedTotal(50, 100, 100, 120, 0.5), j.total(), EPS);
         assertTrue(s.executeEnchantSellMoney(a, "A", SHARP, 20, 100, T0 + 30).ok());
         assertEquals(0.0, s.store().soldToday(a, 100), EPS);
         var next = s.judgeEnchantSell(a, SHARP, 20, 20, 100);
@@ -228,10 +231,12 @@ class DailySellCapScopeTest {
         var big = s.judgeXpSell(a, 640, 640, 100); // 32 credit > 10 headroom — all-or-nothing refusal
         assertFalse(big.ok());
         assertTrue(big.refusal().contains("daily sell cap"));
-        var small = s.judgeXpSell(a, 100, 640, 100); // 5 credit fits
+        var small = s.judgeXpSell(a, 100, 640, 100); // the integrated credit (≈4.14) fits
         assertTrue(small.ok());
         assertTrue(s.executeXpSellMoney(a, "A", 100, 100, T0 + 2).ok());
-        assertEquals(395.0, s.store().soldToday(a, 100), EPS); // the backup sale fed the counter
+        // §M23 (0.4.3): the counter feeds the SETTLED credit — the curve integral
+        // ∫₁₀₀²⁰⁰ of the 0.05 XP curve — not the pre-0.4.3 flat 5.0.
+        assertEquals(390.0 + PriceMath.integratedTotal(0.05, 100, 100, 200, 0.5), s.store().soldToday(a, 100), EPS);
     }
 
     @Test
@@ -245,6 +250,9 @@ class DailySellCapScopeTest {
         assertTrue(j.qty() < 20); // the 400/day cap binds (unit price ~50)
         assertTrue(j.qty() * unit <= 400.0 + EPS);
         assertTrue(s.executeEnchantSellMoney(a, "A", SHARP, j.qty(), 100, T0 + 2).ok());
-        assertEquals(j.qty() * unit, s.store().soldToday(a, 100), EPS);
+        // §M23 (0.4.3): the counter feeds the SETTLED total (the curve integral over
+        // the sliced quantity), which stays within the cap the flat slice computed.
+        assertEquals(j.total(), s.store().soldToday(a, 100), EPS);
+        assertEquals(PriceMath.integratedTotal(50, 100, 100, 100 + j.qty(), 0.5), j.total(), EPS);
     }
 }

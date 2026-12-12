@@ -53,6 +53,48 @@ public final class PriceMath {
         return Math.max(SHADOW_FLOOR, shadowQty - Math.max(0, qty));
     }
 
+    /**
+     * The §M23 (0.4.3) settlement integral: the total value of
+     * moving the shadow from {@code shadowFrom} to {@code shadowTo}
+     * along the anchored mimic curve — ∫ anchorPrice ×
+     * (anchorQty / q)^elasticity dq between the two shadow
+     * quantities, always non-negative (direction is the caller's
+     * business). A trade that settles for this total prices its
+     * own impact IN: each successive unit settles at the price
+     * the units before it pushed the curve to, so a round trip
+     * over the same shadow interval costs exactly what it pays
+     * and no money is created by the cycle (the pre-0.4.3 flat
+     * settlement paid the whole quantity at the pre-trade price
+     * and moved the shadow only after payment — the standalone
+     * sell→buyback mint, audit B1).
+     *
+     * Degenerate inputs mirror mimicPrice: a non-positive anchor
+     * price settles nothing; a non-positive anchor quantity or a
+     * zero elasticity means the curve is flat, so the total is
+     * the anchor price times the quantity moved. Elasticity
+     * exactly 1 takes the logarithmic form. For elasticity < 1
+     * the integral down to a zero shadow is finite and exact
+     * (a buy that drains the book prices the full traded
+     * quantity, including the units below the display floor);
+     * for elasticity ≥ 1 the lower bound is clamped to
+     * SHADOW_FLOOR so the total stays finite.
+     */
+    public static double integratedTotal(double anchorPrice, double anchorQty,
+                                         double shadowFrom, double shadowTo, double elasticity) {
+        if (anchorPrice <= 0) return 0;
+        double moved = Math.abs(shadowTo - shadowFrom);
+        if (moved <= 0) return 0;
+        if (anchorQty <= 0 || elasticity == 0) return anchorPrice * moved;
+        double lo = Math.min(shadowFrom, shadowTo);
+        double hi = Math.max(shadowFrom, shadowTo);
+        if (elasticity == 1.0) {
+            return anchorPrice * anchorQty * Math.log(hi / Math.max(lo, SHADOW_FLOOR));
+        }
+        double loTerm = elasticity < 1.0 && lo <= 0 ? 0 : Math.pow(Math.max(lo, SHADOW_FLOOR), 1.0 - elasticity);
+        return anchorPrice * Math.pow(anchorQty, elasticity)
+                * (Math.pow(hi, 1.0 - elasticity) - loTerm) / (1.0 - elasticity);
+    }
+
     /** An export of {@code qty} units adds to the shadow supply. */
     public static double shadowAfterExport(double shadowQty, int qty) {
         return shadowQty + Math.max(0, qty);
